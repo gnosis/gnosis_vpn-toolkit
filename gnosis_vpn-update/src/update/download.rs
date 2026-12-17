@@ -44,12 +44,14 @@ struct Outage {
 /// Fetch `url` into `file`, resuming across connection drops. Returns the
 /// total bytes written. The caller owns preflight (scheme check, file
 /// creation) and postflight (flush, size and SHA-256 verification).
+/// `on_progress` gets the bytes on disk after every write, and 0 on a restart.
 pub(super) async fn fetch_with_resume(
     client: &reqwest::Client,
     url: &url::Url,
     file: &mut tokio::fs::File,
     expected: u64, // manifest size_bytes; 0 = unknown
     policy: &RetryPolicy,
+    on_progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<u64, DownloadError> {
     let mut bytes_done: u64 = 0;
     let mut validator: Option<HeaderValue> = None;
@@ -118,6 +120,7 @@ pub(super) async fn fetch_with_resume(
                 file.seek(SeekFrom::Start(0)).await?;
                 bytes_done = 0;
                 validator = None;
+                on_progress(0);
             }
             // A status response proves connectivity is back; retrying an
             // erroring origin every second would not fix it — fail fast.
@@ -137,6 +140,7 @@ pub(super) async fn fetch_with_resume(
                 Ok(Some(chunk)) => {
                     file.write_all(&chunk).await?;
                     bytes_done += chunk.len() as u64;
+                    on_progress(bytes_done);
                     if let Some(o) = outage.take() {
                         tracing::info!(
                             bytes_done,
@@ -252,10 +256,52 @@ mod tests {
         expected: u64,
         policy: &RetryPolicy,
     ) -> Result<u64, DownloadError> {
+        fetch_reporting(addr, path, expected, policy, &mut |_| {}).await
+    }
+
+    async fn fetch_reporting(
+        addr: SocketAddr,
+        path: &std::path::Path,
+        expected: u64,
+        policy: &RetryPolicy,
+        on_progress: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<u64, DownloadError> {
         let mut file = tokio::fs::File::create(path).await.unwrap();
-        let result = fetch_with_resume(&test_client(), &artifact_url(addr), &mut file, expected, policy).await;
+        let result = fetch_with_resume(
+            &test_client(),
+            &artifact_url(addr),
+            &mut file,
+            expected,
+            policy,
+            on_progress,
+        )
+        .await;
         file.flush().await.unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn progress_grows_across_a_resume_and_ends_at_the_total() {
+        let payload = payload();
+        let conn1 = http_response("200 OK", &[], payload.len(), &payload[..500]);
+        let conn2 = http_response(
+            "206 Partial Content",
+            &[("content-range", format!("bytes 500-999/{}", payload.len()))],
+            500,
+            &payload[500..],
+        );
+        let (addr, _rx) = spawn_server(vec![conn1, conn2], AfterScript::CloseConnections).await;
+        let path = test_file_path("progress-resume");
+        let mut seen = Vec::new();
+
+        fetch_reporting(addr, &path, 1000, &fast_policy(2000), &mut |n| seen.push(n))
+            .await
+            .unwrap();
+
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "not growing: {seen:?}");
+        assert!(seen.contains(&500), "resume point missing: {seen:?}");
+        assert_eq!(seen.last(), Some(&1000));
+        let _ = tokio::fs::remove_file(&path).await;
     }
 
     #[tokio::test]

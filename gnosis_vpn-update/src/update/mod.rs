@@ -160,15 +160,14 @@ impl std::fmt::Display for UpdateStage {
     }
 }
 
-/// Streaming status emitted by the install engine. Deliberately coarse phase
-/// markers — no byte-level progress — so the app can render a simple, stable
-/// UI. The engine streams `Checking → Downloading → Installing` then a terminal
-/// `Completed`/`Failed`.
+/// Streaming status emitted by the install engine: phase markers
+/// `Checking → Downloading → Installing`, then a terminal `Completed`/`Failed`.
+/// `DownloadProgress` lines follow `Downloading`, one per whole percent.
 ///
-/// There is intentionally no download byte counter. Rich release info (target
-/// version, notes, size) is available from the separate `check-update` command
-/// ([`CheckOutcome::Available`]), not from this stream. The download-finished
-/// moment is signalled by the arrival of `Installing`.
+/// Rich release info (target version, notes, size) is available from the
+/// separate `check-update` command ([`CheckOutcome::Available`]), not from
+/// this stream. The download-finished moment is signalled by the arrival of
+/// `Installing`.
 ///
 /// Serialized to stdout as one JSON object per line.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +176,12 @@ pub enum UpdateStatus {
     Checking,
     /// The update download has started.
     Downloading,
+    /// Its own variant so a consumer that predates it still parses `Downloading`.
+    DownloadProgress {
+        percent: u8,
+        bytes_done: u64,
+        total_bytes: u64,
+    },
     /// Download finished; the platform installer is now running.
     Installing,
     /// Terminal success — the newly installed version.
@@ -202,6 +207,7 @@ impl std::fmt::Display for UpdateStatus {
         match self {
             UpdateStatus::Checking => f.write_str("checking for updates"),
             UpdateStatus::Downloading => f.write_str("downloading update"),
+            UpdateStatus::DownloadProgress { percent, .. } => write!(f, "downloading update: {percent}%"),
             UpdateStatus::Installing => f.write_str("installing update"),
             UpdateStatus::Completed { new_version } => write!(f, "completed: {new_version}"),
             UpdateStatus::Failed { stage, error } => write!(f, "failed at {stage}: {error}"),
@@ -356,8 +362,8 @@ pub struct EngineInput {
 /// The engine emits this coarse sequence:
 /// 1. `Checking` → resolve what to install (manifest fetch + integrity; SHA
 ///    only for now, PGP TODO)
-/// 2. `Downloading` → the `.pkg` download has started, followed by a silent
-///    SHA-256 and pkg signature verify
+/// 2. `Downloading` → the `.pkg` download has started, then `DownloadProgress`
+///    per whole percent, followed by a silent SHA-256 and pkg signature verify
 /// 3. `Installing` → download finished, `installer(8)` running
 /// 4. terminal `Completed { new_version }`
 ///
@@ -422,7 +428,7 @@ async fn drive_engine(
 
     let _ = tx.send(UpdateStatus::Downloading).await;
 
-    let artifact_path = download_artifact(input, &release)
+    let artifact_path = download_artifact(input, &release, tx)
         .await
         .map_err(|e| (UpdateStage::Download, e.to_string()))?;
 
@@ -603,7 +609,16 @@ fn safe_artifact_filename(url: &url::Url) -> Option<String> {
     }
 }
 
-async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Result<PathBuf, DownloadError> {
+/// Whole percent of `total_bytes` downloaded; `None` when the manifest gave no size.
+fn download_percent(bytes_done: u64, total_bytes: u64) -> Option<u8> {
+    (total_bytes != 0).then(|| (bytes_done.saturating_mul(100) / total_bytes).min(100) as u8)
+}
+
+async fn download_artifact(
+    input: &EngineInput,
+    release: &ChannelRelease,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<PathBuf, DownloadError> {
     // The privileged updater must never fetch the artifact over cleartext.
     // Manifest PGP verification is currently disabled, so an http:// URL would
     // leave the SHA256 check as the sole integrity control over an exposed
@@ -652,12 +667,29 @@ async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Res
     // connection drops. fetch_with_resume retries and continues via HTTP Range
     // requests instead of failing on the first drop; on error the partial file
     // is removed so a re-run starts fresh (no cross-run resume).
+    let mut last_percent = None;
+    let mut on_progress = |bytes_done: u64| {
+        let percent = download_percent(bytes_done, expected);
+        if percent == last_percent {
+            return;
+        }
+        last_percent = percent;
+        if let Some(percent) = percent {
+            // try_send: a consumer that stopped reading must not stall the download.
+            let _ = tx.try_send(UpdateStatus::DownloadProgress {
+                percent,
+                bytes_done,
+                total_bytes: expected,
+            });
+        }
+    };
     let bytes_done = match download::fetch_with_resume(
         &input.client,
         &release.download_url,
         &mut file,
         expected,
         &download::RetryPolicy::PROD,
+        &mut on_progress,
     )
     .await
     {
@@ -1272,6 +1304,15 @@ mod tests {
     }
 
     #[test]
+    fn download_percent_floors_caps_and_needs_a_size() {
+        assert_eq!(download_percent(0, 1000), Some(0));
+        assert_eq!(download_percent(999, 1000), Some(99));
+        assert_eq!(download_percent(1000, 1000), Some(100));
+        assert_eq!(download_percent(1500, 1000), Some(100));
+        assert_eq!(download_percent(500, 0), None);
+    }
+
+    #[test]
     fn update_status_roundtrips_through_json() {
         // Unit phase markers serialize as a bare tag string.
         let j = serde_json::to_string(&UpdateStatus::Downloading).expect("ser");
@@ -1280,6 +1321,18 @@ mod tests {
             serde_json::from_str::<UpdateStatus>(&j).expect("de"),
             UpdateStatus::Downloading
         ));
+
+        let progress = UpdateStatus::DownloadProgress {
+            percent: 34,
+            bytes_done: 340,
+            total_bytes: 1000,
+        };
+        assert_eq!(
+            serde_json::to_string(&progress).expect("ser"),
+            r#"{"DownloadProgress":{"percent":34,"bytes_done":340,"total_bytes":1000}}"#
+        );
+        assert!(!progress.is_terminal());
+        assert_eq!(progress.to_string(), "downloading update: 34%");
 
         // A data-carrying terminal variant round-trips its payload.
         let c = UpdateStatus::Completed {

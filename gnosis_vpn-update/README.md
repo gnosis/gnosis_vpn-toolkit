@@ -2,8 +2,12 @@
 
 Self-updater for the Gnosis VPN client. Spawned as root by `gnosis_vpn-app`
 (`sudo -n /usr/local/bin/gnosis_vpn-update update ...`); emits NDJSON statuses
-(`Checking | Downloading | Installing | Completed | Failed`) on stdout. See the
-module docs in `src/` for the engine details.
+(`Checking | Downloading | Installing | Completed | Failed`) on stdout. While
+downloading it adds one `{"DownloadProgress":{"percent":34,"bytes_done":…,"total_bytes":…}}`
+line per whole percent; a download restarted from byte 0 drops back. An
+`update` run also appends its log to `/Library/Logs/GnosisVPN/updates.log`,
+which the app's log export includes. See the module docs in `src/` for the
+engine details.
 
 `check-update` instead prints a single object — the checked `channel`, the
 gated `outcome`, the `end_of_life` covering the installed version (omitted when
