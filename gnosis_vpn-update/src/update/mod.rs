@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::manifest::{self, Channel, ChannelRelease, EndOfLife, Manifest};
 
@@ -177,11 +177,7 @@ pub enum UpdateStatus {
     /// The update download has started.
     Downloading,
     /// Its own variant so a consumer that predates it still parses `Downloading`.
-    DownloadProgress {
-        percent: u8,
-        bytes_done: u64,
-        total_bytes: u64,
-    },
+    DownloadProgress { percent: u8 },
     /// Download finished; the platform installer is now running.
     Installing,
     /// Terminal success — the newly installed version.
@@ -207,7 +203,7 @@ impl std::fmt::Display for UpdateStatus {
         match self {
             UpdateStatus::Checking => f.write_str("checking for updates"),
             UpdateStatus::Downloading => f.write_str("downloading update"),
-            UpdateStatus::DownloadProgress { percent, .. } => write!(f, "downloading update: {percent}%"),
+            UpdateStatus::DownloadProgress { percent } => write!(f, "downloading update: {percent}%"),
             UpdateStatus::Installing => f.write_str("installing update"),
             UpdateStatus::Completed { new_version } => write!(f, "completed: {new_version}"),
             UpdateStatus::Failed { stage, error } => write!(f, "failed at {stage}: {error}"),
@@ -609,9 +605,24 @@ fn safe_artifact_filename(url: &url::Url) -> Option<String> {
     }
 }
 
-/// Whole percent of `total_bytes` downloaded; `None` when the manifest gave no size.
-fn download_percent(bytes_done: u64, total_bytes: u64) -> Option<u8> {
-    (total_bytes != 0).then(|| (bytes_done.saturating_mul(100) / total_bytes).min(100) as u8)
+/// Whole percent of a non-zero `total_bytes` downloaded.
+fn download_percent(bytes_done: u64, total_bytes: u64) -> u8 {
+    (bytes_done.saturating_mul(100) / total_bytes).min(100) as u8
+}
+
+/// Turns the download's byte count into one status per new whole percent, until the download drops its sender.
+/// A slow consumer delays these statuses, never the download: the watch keeps only the latest count.
+async fn report_progress(mut bytes: watch::Receiver<u64>, total_bytes: u64, tx: mpsc::Sender<UpdateStatus>) {
+    let mut last_percent = None;
+    while bytes.changed().await.is_ok() {
+        let percent = download_percent(*bytes.borrow_and_update(), total_bytes);
+        if last_percent.replace(percent) == Some(percent) {
+            continue;
+        }
+        if tx.send(UpdateStatus::DownloadProgress { percent }).await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn download_artifact(
@@ -667,32 +678,24 @@ async fn download_artifact(
     // connection drops. fetch_with_resume retries and continues via HTTP Range
     // requests instead of failing on the first drop; on error the partial file
     // is removed so a re-run starts fresh (no cross-run resume).
-    let mut last_percent = None;
-    let mut on_progress = |bytes_done: u64| {
-        let percent = download_percent(bytes_done, expected);
-        if percent == last_percent {
-            return;
-        }
-        last_percent = percent;
-        if let Some(percent) = percent {
-            // try_send: a consumer that stopped reading must not stall the download.
-            let _ = tx.try_send(UpdateStatus::DownloadProgress {
-                percent,
-                bytes_done,
-                total_bytes: expected,
-            });
-        }
-    };
-    let bytes_done = match download::fetch_with_resume(
+    let (progress, bytes) = watch::channel(0);
+    // No size in the manifest, no percent to report.
+    let reporter = (expected != 0).then(|| tokio::spawn(report_progress(bytes, expected, tx.clone())));
+    let fetched = download::fetch_with_resume(
         &input.client,
         &release.download_url,
         &mut file,
         expected,
         &download::RetryPolicy::PROD,
-        &mut on_progress,
+        &progress,
     )
-    .await
-    {
+    .await;
+    drop(progress);
+    // Awaited so the last percent precedes `Installing`.
+    if let Some(reporter) = reporter {
+        let _ = reporter.await;
+    }
+    let bytes_done = match fetched {
         Ok(n) => n,
         Err(e) => {
             drop(file);
@@ -1304,12 +1307,37 @@ mod tests {
     }
 
     #[test]
-    fn download_percent_floors_caps_and_needs_a_size() {
-        assert_eq!(download_percent(0, 1000), Some(0));
-        assert_eq!(download_percent(999, 1000), Some(99));
-        assert_eq!(download_percent(1000, 1000), Some(100));
-        assert_eq!(download_percent(1500, 1000), Some(100));
-        assert_eq!(download_percent(500, 0), None);
+    fn download_percent_floors_and_caps() {
+        assert_eq!(download_percent(0, 1000), 0);
+        assert_eq!(download_percent(999, 1000), 99);
+        assert_eq!(download_percent(1000, 1000), 100);
+        assert_eq!(download_percent(1500, 1000), 100);
+    }
+
+    #[tokio::test]
+    async fn report_progress_sends_each_new_percent_and_the_final_count() {
+        let (progress, bytes) = watch::channel(0);
+        let (tx, mut rx) = mpsc::channel(8);
+        let reporter = tokio::spawn(report_progress(bytes, 1000, tx));
+
+        let mut percents = Vec::new();
+        for bytes_done in [340, 345, 0] {
+            progress.send_replace(bytes_done);
+            if bytes_done != 345 {
+                let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await else {
+                    panic!("no progress status");
+                };
+                percents.push(percent);
+            }
+        }
+        progress.send_replace(1000);
+        drop(progress);
+        reporter.await.expect("reporter");
+        while let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await {
+            percents.push(percent);
+        }
+
+        assert_eq!(percents, [34, 0, 100]);
     }
 
     #[test]
@@ -1322,14 +1350,10 @@ mod tests {
             UpdateStatus::Downloading
         ));
 
-        let progress = UpdateStatus::DownloadProgress {
-            percent: 34,
-            bytes_done: 340,
-            total_bytes: 1000,
-        };
+        let progress = UpdateStatus::DownloadProgress { percent: 34 };
         assert_eq!(
             serde_json::to_string(&progress).expect("ser"),
-            r#"{"DownloadProgress":{"percent":34,"bytes_done":340,"total_bytes":1000}}"#
+            r#"{"DownloadProgress":{"percent":34}}"#
         );
         assert!(!progress.is_terminal());
         assert_eq!(progress.to_string(), "downloading update: 34%");
