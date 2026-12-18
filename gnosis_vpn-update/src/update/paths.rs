@@ -20,7 +20,7 @@ pub fn attempt_state_path() -> PathBuf {
     Path::new(STATE_DIR).join("last_update_attempt.json")
 }
 
-/// One line per finished update, rotated by newsyslog like the service log.
+/// The `update` run's log plus one `status=` line per finished update, rotated by newsyslog like the service log.
 #[cfg(target_os = "macos")]
 pub fn audit_log_path() -> PathBuf {
     Path::new(LOG_DIR).join("updates.log")

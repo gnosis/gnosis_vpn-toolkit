@@ -12,8 +12,8 @@ use gnosis_vpn_update::update::{self, CheckOutcome, CheckResult, UpdateStage, Up
 
 #[tokio::main]
 async fn main() {
-    logging::setup(None);
     let cli = cli::parse();
+    logging::setup(log_file(&cli.command).as_deref());
     // Plain throughout: the app passes `--output json`. Either format goes to
     // stdout; stderr stays logs.
     let format = cli.output.unwrap_or(OutputFormat::Plain);
@@ -28,6 +28,17 @@ async fn main() {
     };
 
     process::exit(code);
+}
+
+/// Only `update` runs as root and can write there; the app's log export reads this file.
+#[cfg(target_os = "macos")]
+fn log_file(command: &Command) -> Option<std::path::PathBuf> {
+    matches!(command, Command::Update(_)).then(update::paths::audit_log_path)
+}
+
+#[cfg(target_os = "linux")]
+fn log_file(_command: &Command) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// Connect (TCP+TLS) deadline per attempt. A TLS 1.3 handshake over a 3 s-RTT

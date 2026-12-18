@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::manifest::{self, Channel, ChannelRelease, EndOfLife, Manifest};
 
@@ -160,15 +160,14 @@ impl std::fmt::Display for UpdateStage {
     }
 }
 
-/// Streaming status emitted by the install engine. Deliberately coarse phase
-/// markers — no byte-level progress — so the app can render a simple, stable
-/// UI. The engine streams `Checking → Downloading → Installing` then a terminal
-/// `Completed`/`Failed`.
+/// Streaming status emitted by the install engine: phase markers
+/// `Checking → Downloading → Installing`, then a terminal `Completed`/`Failed`.
+/// `DownloadProgress` lines follow `Downloading`, one per whole percent.
 ///
-/// There is intentionally no download byte counter. Rich release info (target
-/// version, notes, size) is available from the separate `check-update` command
-/// ([`CheckOutcome::Available`]), not from this stream. The download-finished
-/// moment is signalled by the arrival of `Installing`.
+/// Rich release info (target version, notes, size) is available from the
+/// separate `check-update` command ([`CheckOutcome::Available`]), not from
+/// this stream. The download-finished moment is signalled by the arrival of
+/// `Installing`.
 ///
 /// Serialized to stdout as one JSON object per line.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +176,8 @@ pub enum UpdateStatus {
     Checking,
     /// The update download has started.
     Downloading,
+    /// Its own variant so a consumer that predates it still parses `Downloading`.
+    DownloadProgress { percent: u8 },
     /// Download finished; the platform installer is now running.
     Installing,
     /// Terminal success — the newly installed version.
@@ -202,6 +203,7 @@ impl std::fmt::Display for UpdateStatus {
         match self {
             UpdateStatus::Checking => f.write_str("checking for updates"),
             UpdateStatus::Downloading => f.write_str("downloading update"),
+            UpdateStatus::DownloadProgress { percent } => write!(f, "downloading update: {percent}%"),
             UpdateStatus::Installing => f.write_str("installing update"),
             UpdateStatus::Completed { new_version } => write!(f, "completed: {new_version}"),
             UpdateStatus::Failed { stage, error } => write!(f, "failed at {stage}: {error}"),
@@ -356,8 +358,8 @@ pub struct EngineInput {
 /// The engine emits this coarse sequence:
 /// 1. `Checking` → resolve what to install (manifest fetch + integrity; SHA
 ///    only for now, PGP TODO)
-/// 2. `Downloading` → the `.pkg` download has started, followed by a silent
-///    SHA-256 and pkg signature verify
+/// 2. `Downloading` → the `.pkg` download has started, then `DownloadProgress`
+///    per whole percent, followed by a silent SHA-256 and pkg signature verify
 /// 3. `Installing` → download finished, `installer(8)` running
 /// 4. terminal `Completed { new_version }`
 ///
@@ -422,7 +424,7 @@ async fn drive_engine(
 
     let _ = tx.send(UpdateStatus::Downloading).await;
 
-    let artifact_path = download_artifact(input, &release)
+    let artifact_path = download_artifact(input, &release, tx)
         .await
         .map_err(|e| (UpdateStage::Download, e.to_string()))?;
 
@@ -603,7 +605,31 @@ fn safe_artifact_filename(url: &url::Url) -> Option<String> {
     }
 }
 
-async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Result<PathBuf, DownloadError> {
+/// Whole percent of a non-zero `total_bytes` downloaded.
+fn download_percent(bytes_done: u64, total_bytes: u64) -> u8 {
+    (bytes_done.saturating_mul(100) / total_bytes).min(100) as u8
+}
+
+/// Turns the download's byte count into one status per new whole percent, until the download drops its sender.
+/// A slow consumer delays these statuses, never the download: the watch keeps only the latest count.
+async fn report_progress(mut bytes: watch::Receiver<u64>, total_bytes: u64, tx: mpsc::Sender<UpdateStatus>) {
+    let mut last_percent = None;
+    while bytes.changed().await.is_ok() {
+        let percent = download_percent(*bytes.borrow_and_update(), total_bytes);
+        if last_percent.replace(percent) == Some(percent) {
+            continue;
+        }
+        if tx.send(UpdateStatus::DownloadProgress { percent }).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn download_artifact(
+    input: &EngineInput,
+    release: &ChannelRelease,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<PathBuf, DownloadError> {
     // The privileged updater must never fetch the artifact over cleartext.
     // Manifest PGP verification is currently disabled, so an http:// URL would
     // leave the SHA256 check as the sole integrity control over an exposed
@@ -652,15 +678,24 @@ async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Res
     // connection drops. fetch_with_resume retries and continues via HTTP Range
     // requests instead of failing on the first drop; on error the partial file
     // is removed so a re-run starts fresh (no cross-run resume).
-    let bytes_done = match download::fetch_with_resume(
+    let (progress, bytes) = watch::channel(0);
+    // No size in the manifest, no percent to report.
+    let reporter = (expected != 0).then(|| tokio::spawn(report_progress(bytes, expected, tx.clone())));
+    let fetched = download::fetch_with_resume(
         &input.client,
         &release.download_url,
         &mut file,
         expected,
         &download::RetryPolicy::PROD,
+        &progress,
     )
-    .await
-    {
+    .await;
+    drop(progress);
+    // Awaited so the last percent precedes `Installing`.
+    if let Some(reporter) = reporter {
+        let _ = reporter.await;
+    }
+    let bytes_done = match fetched {
         Ok(n) => n,
         Err(e) => {
             drop(file);
@@ -1272,6 +1307,40 @@ mod tests {
     }
 
     #[test]
+    fn download_percent_floors_and_caps() {
+        assert_eq!(download_percent(0, 1000), 0);
+        assert_eq!(download_percent(999, 1000), 99);
+        assert_eq!(download_percent(1000, 1000), 100);
+        assert_eq!(download_percent(1500, 1000), 100);
+    }
+
+    #[tokio::test]
+    async fn report_progress_sends_each_new_percent_and_the_final_count() {
+        let (progress, bytes) = watch::channel(0);
+        let (tx, mut rx) = mpsc::channel(8);
+        let reporter = tokio::spawn(report_progress(bytes, 1000, tx));
+
+        let mut percents = Vec::new();
+        for bytes_done in [340, 345, 0] {
+            progress.send_replace(bytes_done);
+            if bytes_done != 345 {
+                let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await else {
+                    panic!("no progress status");
+                };
+                percents.push(percent);
+            }
+        }
+        progress.send_replace(1000);
+        drop(progress);
+        reporter.await.expect("reporter");
+        while let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await {
+            percents.push(percent);
+        }
+
+        assert_eq!(percents, [34, 0, 100]);
+    }
+
+    #[test]
     fn update_status_roundtrips_through_json() {
         // Unit phase markers serialize as a bare tag string.
         let j = serde_json::to_string(&UpdateStatus::Downloading).expect("ser");
@@ -1280,6 +1349,14 @@ mod tests {
             serde_json::from_str::<UpdateStatus>(&j).expect("de"),
             UpdateStatus::Downloading
         ));
+
+        let progress = UpdateStatus::DownloadProgress { percent: 34 };
+        assert_eq!(
+            serde_json::to_string(&progress).expect("ser"),
+            r#"{"DownloadProgress":{"percent":34}}"#
+        );
+        assert!(!progress.is_terminal());
+        assert_eq!(progress.to_string(), "downloading update: 34%");
 
         // A data-carrying terminal variant round-trips its payload.
         let c = UpdateStatus::Completed {
