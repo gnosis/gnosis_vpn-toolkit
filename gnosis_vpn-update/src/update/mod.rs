@@ -8,7 +8,6 @@
 //!
 //! The engine downloads a `.pkg`, verifies its SHA-256 and signature, and runs `installer(8)`. macOS only.
 
-pub mod choices;
 mod download;
 #[cfg(target_os = "macos")]
 pub mod loader;
@@ -442,13 +441,6 @@ async fn drive_engine(
         return Err((UpdateStage::Verify, e));
     }
 
-    // Pin the installer choices *before* showing the loader so a failure here
-    // never leaves the window up, and the show→dismiss span below stays a
-    // straight line with no early return.
-    let choice_changes_path = write_choice_changes(&choices::InstallerChoices::detect(), &input.download_dir)
-        .await
-        .map_err(|e| (UpdateStage::Install, e))?;
-
     // From here on the install must run to completion: on an app-triggered
     // update the pkg preinstall kills the app that spawned this process and
     // the collateral signals must not take the updater down mid-install —
@@ -472,7 +464,7 @@ async fn drive_engine(
     #[cfg(target_os = "macos")]
     let aside = self_update::rename_aside();
 
-    let install_result = install_platform::install(&artifact_path, choice_changes_path.as_deref()).await;
+    let install_result = install_platform::install(&artifact_path).await;
 
     // Dismiss as soon as installer(8) returns: on CLI installs the postinstall
     // relaunches the app *mid-postinstall* — before installer(8) even exits —
@@ -492,9 +484,6 @@ async fn drive_engine(
     install_result.map_err(|e| (UpdateStage::Install, e))?;
     // The download is cache: nothing reads it after a successful install.
     remove_leftover(&artifact_path).await;
-    if let Some(path) = &choice_changes_path {
-        remove_leftover(path).await;
-    }
     Ok(EngineOutcome {
         version: release.version.clone(),
         updater_version,
@@ -504,34 +493,6 @@ async fn drive_engine(
 async fn remove_leftover(path: &std::path::Path) {
     if let Err(e) = tokio::fs::remove_file(path).await {
         tracing::debug!(path = %path.display(), error = %e, "cannot remove install leftover");
-    }
-}
-
-/// Write the choice-changes plist pinning the installed network/loglevel
-/// selections into `dir` and return its path, so the pkg's default choices
-/// (jura, debug) don't flip them on a CLI install — see `choices`. `None`
-/// (with a warning) when no installed selection was detected.
-async fn write_choice_changes(
-    installed: &choices::InstallerChoices,
-    dir: &std::path::Path,
-) -> Result<Option<PathBuf>, String> {
-    match installed.to_choice_changes_xml() {
-        Some(xml) => {
-            tracing::info!(
-                network = ?installed.network,
-                loglevel = ?installed.loglevel,
-                "pinning installer choices to the installed selection"
-            );
-            let path = dir.join("choice_changes.xml");
-            tokio::fs::write(&path, xml)
-                .await
-                .map_err(|e| format!("cannot write installer choice changes: {e}"))?;
-            Ok(Some(path))
-        }
-        None => {
-            tracing::warn!("no installed network/loglevel selection detected; installer defaults apply");
-            Ok(None)
-        }
     }
 }
 
@@ -832,11 +793,6 @@ pub(crate) mod install_platform {
 
     /// Spawn `installer(8)` for the downloaded `.pkg` and wait for it to exit.
     ///
-    /// `choice_changes` is an optional choice-changes plist passed via
-    /// `-applyChoiceChangesXML` to pin the distribution package's choices
-    /// (network, log level) to the installed selection instead of the
-    /// package defaults (see [`super::choices`]).
-    ///
     /// The process should be ready to exit immediately after this returns: the
     /// postinstall reloads launchd which respawns the new binary.
     ///
@@ -849,15 +805,13 @@ pub(crate) mod install_platform {
     /// `audit_log`, the terminal NDJSON emit) must not re-read or re-exec
     /// this process's own binary; the only deliberate exec afterwards is
     /// `self_update::finish` probing the NEW on-disk binary's `version`.
-    pub async fn install(path: &Path, choice_changes: Option<&Path>) -> Result<(), String> {
+    pub async fn install(path: &Path) -> Result<(), String> {
         use std::process::Stdio;
         use std::time::Duration;
 
         let mut command = Command::new("installer");
+        // No choice pinning: the pkg's startSelected() restores the previous picks from installed.plist.
         command.arg("-pkg").arg(path).arg("-target").arg("/");
-        if let Some(changes) = choice_changes {
-            command.arg("-applyChoiceChangesXML").arg(changes);
-        }
 
         // Wait for the CHILD to exit, not for pipe EOF (`output()` waits for
         // the latter): anything the install scripts leave behind holding a
@@ -944,7 +898,7 @@ pub(crate) mod install_platform {
 pub(crate) mod install_platform {
     use std::path::Path;
 
-    pub async fn install(_path: &Path, _choice_changes: Option<&Path>) -> Result<(), String> {
+    pub async fn install(_path: &Path) -> Result<(), String> {
         Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 }
@@ -1001,43 +955,6 @@ mod tests {
 
     fn json_of(result: &CheckResult) -> serde_json::Value {
         serde_json::to_value(result).expect("serialize CheckResult")
-    }
-
-    #[tokio::test]
-    async fn write_choice_changes_writes_xml_and_returns_its_path() {
-        let dir = std::env::temp_dir().join(format!("gnosis_vpn-update-test-choices-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let installed = choices::InstallerChoices {
-            network: Some("rotsee".to_string()),
-            loglevel: Some("info".to_string()),
-        };
-        let path = write_choice_changes(&installed, &dir).await.unwrap().unwrap();
-        assert_eq!(path, dir.join("choice_changes.xml"));
-        let xml = std::fs::read_to_string(&path).unwrap();
-        assert!(xml.contains("rotsee"));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_choice_changes_is_none_without_installed_selection_and_errs_on_bad_dir() {
-        let no_selection = choices::InstallerChoices::default();
-        assert_eq!(
-            write_choice_changes(&no_selection, &std::env::temp_dir())
-                .await
-                .unwrap(),
-            None
-        );
-
-        let installed = choices::InstallerChoices {
-            network: Some("rotsee".to_string()),
-            loglevel: None,
-        };
-        let missing_dir = std::env::temp_dir().join(format!("gnosis_vpn-update-test-nodir-{}", std::process::id()));
-        let err = write_choice_changes(&installed, &missing_dir).await.unwrap_err();
-        assert!(err.contains("cannot write installer choice changes"));
     }
 
     #[test]
