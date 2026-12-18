@@ -143,12 +143,9 @@ timeout; exhausting it aborts the check with a timeout error, and the causes of
 the individual attempts are in the stderr log. Retries are logged to stderr
 only; stdout still carries one result.
 
-Installer choices made at original install time (HOPR network jura/rotsee, log
-level) are preserved across updates: the updater detects the installed
-selection (from the `/etc/gnosisvpn/config.toml` symlink target, falling back
-to the choice files under `/Library/Application Support/GnosisVPN/installer/`) and pins it via
-`installer -applyChoiceChangesXML`, so a CLI-driven update never flips a rotsee
-install back to the package default (jura).
+Installer choices (HOPR network, log level) survive updates without the
+updater's help: the package starts on the previous install's picks, recorded in
+`/Library/Application Support/GnosisVPN/installer/installed.plist`.
 
 ### Platform support
 
