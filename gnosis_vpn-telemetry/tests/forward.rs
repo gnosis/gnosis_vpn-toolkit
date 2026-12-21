@@ -189,41 +189,6 @@ fn a_failing_push_is_logged_once_and_the_loop_keeps_going() {
 }
 
 #[test]
-fn check_pushes_once_and_says_what_the_collector_answered() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ctl = fake_ctl(tmp.path());
-    let ctl = ctl.to_str().expect("utf8");
-
-    let (port, collected) = collector(OK);
-    let out = command(&[
-        "--check",
-        "--endpoint",
-        &format!("http://127.0.0.1:{port}"),
-        "--ctl-path",
-        ctl,
-    ])
-    .output()
-    .expect("run");
-    assert!(out.status.success(), "{out:?}");
-    assert!(text(&out.stdout).starts_with("ok: pushed 2 metric families"), "{out:?}");
-    collected.recv_timeout(Duration::from_secs(5)).expect("one push");
-
-    let (port, _rejected) = collector(UNAUTHORIZED);
-    let out = command(&[
-        "--check",
-        "--endpoint",
-        &format!("http://127.0.0.1:{port}"),
-        "--ctl-path",
-        ctl,
-    ])
-    .output()
-    .expect("run");
-    assert_eq!(out.status.code(), Some(69), "{out:?}");
-    let stderr = text(&out.stderr);
-    assert!(stderr.contains("check failed") && stderr.contains("401"), "{stderr}");
-}
-
-#[test]
 fn a_control_binary_that_cannot_run_is_refused_at_once() {
     let out = command(&[
         "--endpoint",

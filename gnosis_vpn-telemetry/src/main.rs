@@ -21,10 +21,6 @@ async fn main() {
 
 async fn run(cli: cli::Cli) -> Result<exitcode::ExitCode, Error> {
     let settings = Settings::from_args(&cli)?;
-    if cli.check {
-        println!("{}", forward::check(&settings).await?);
-    } else {
-        forward::run(&settings).await?;
-    }
+    forward::run(&settings).await?;
     Ok(exitcode::OK)
 }

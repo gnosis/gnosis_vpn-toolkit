@@ -45,13 +45,6 @@ pub struct Cli {
     /// Socket of the client service, handed on to the control binary as `--socket-path`.
     #[arg(short, long)]
     pub socket_path: Option<PathBuf>,
-
-    /// Scrape once and push once, print the outcome and exit instead of looping.
-    ///
-    /// Exits non-zero when the scrape or the push fails, with the HTTP status and the start of the
-    /// response body. Use it to test the endpoint and the credentials.
-    #[arg(long)]
-    pub check: bool,
 }
 
 fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -109,7 +102,6 @@ mod tests {
             "authorization=Basic x",
             "-i",
             "5s",
-            "--check",
         ])
         .expect("parses");
         assert_eq!(cli.endpoint.as_str(), "http://c:4318/");
@@ -120,7 +112,6 @@ mod tests {
         );
         assert_eq!(cli.headers, vec![("authorization".into(), "Basic x".into())]);
         assert_eq!(cli.interval, Duration::from_secs(5));
-        assert!(cli.check);
     }
 
     #[test]

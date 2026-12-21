@@ -1,4 +1,4 @@
-//! The loop: scrape, parse, push, on a timer, until told to stop; and its one-shot, `check`.
+//! The loop: scrape, parse, push, on a timer, until told to stop.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -42,16 +42,6 @@ async fn forward(settings: &Settings, ctx: &Context, exporter: &Exporter) -> Res
         .await
         .map_err(|e| e.to_string())?;
     Ok(families.len())
-}
-
-/// One scrape and one push, here and now; returns the line to print.
-pub async fn check(settings: &Settings) -> Result<String, Error> {
-    let (ctx, exporter) = prepare(settings)?;
-    let families = forward(settings, &ctx, &exporter).await.map_err(Error::CheckFailed)?;
-    Ok(format!(
-        "ok: pushed {families} metric families to {}",
-        redacted(&settings.endpoint)
-    ))
 }
 
 /// Forwards metrics every interval until SIGTERM or SIGINT.

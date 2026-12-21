@@ -15,9 +15,6 @@ all forwarded; cumulative series start at the moment the process started.
 # OTLP_TOKEN is base64 of user:password
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic ${OTLP_TOKEN}"
 
-# test the endpoint and the credentials: one scrape and one push, then exit
-gnosis_vpn-telemetry --check --endpoint https://otlp.staging.hoprnet.link
-
 # forward until SIGTERM or Ctrl-C; logs go to stderr
 gnosis_vpn-telemetry --endpoint https://otlp.staging.hoprnet.link \
     --service-name gnosis_vpn --label vm=e2e-1 --interval 15s
@@ -43,7 +40,6 @@ It refuses to run when `gnosis_vpn-ctl` cannot be run (exit `69`). Run it as the
 | `--timeout`             |                               | Deadline for one scrape and for one push, default `10s`.                            |
 | `--ctl-path`            | `GNOSISVPN_CTL_BINARY`        | The control binary, default `gnosis_vpn-ctl` from `PATH`.                           |
 | `-s, --socket-path`     |                               | Client socket, handed to `gnosis_vpn-ctl --socket-path`.                            |
-| `--check`               |                               | Scrape once and push once, print the outcome and exit.                              |
 
 Arguments are visible in the process list: pass credentials through `OTEL_EXPORTER_OTLP_HEADERS`.
 Set `RUST_LOG=debug` to also log every successful push.
@@ -55,8 +51,6 @@ Set `RUST_LOG=debug` to also log every successful push.
 - Logs go to stderr (journald under systemd). A failing scrape or push is logged once, with the HTTP status and
   the start of the collector's answer, and retried every interval; the recovery is logged too. Nothing is queued:
   the next push carries the current values.
-- `--check` exits `0` on success and `69` when the scrape or the push fails; the error says which, for example
-  `the collector answered 401 Unauthorized: …`.
 
 ## As a service
 
