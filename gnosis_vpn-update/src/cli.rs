@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand, ValueEnum};
 
 pub use gnosis_vpn_toolkit_common::output::OutputFormat;
@@ -43,6 +45,19 @@ pub enum Command {
     /// (root). The caller decides whether the VPN must be connected first.
     Update(UpdateArgs),
 
+    /// Download and verify an update without installing it, streaming
+    /// progress on stdout.
+    ///
+    /// Needs no privileges: the package lands in the calling user's cache and
+    /// the final status names its path, which `install --file` takes.
+    Download(DownloadArgs),
+
+    /// Install a package that `download` fetched.
+    ///
+    /// Must be run with privileges sufficient to install system packages
+    /// (root). The file is copied and verified again before it is installed.
+    Install(InstallArgs),
+
     /// Check whether an update is available; prints one result on stdout.
     CheckUpdate(CheckArgs),
 
@@ -68,6 +83,34 @@ pub struct UpdateArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct DownloadArgs {
+    /// Release channel to download from; defaults to the channel of the
+    /// currently installed version
+    #[arg(short = 'c', long, value_enum)]
+    pub channel: Option<ChannelArg>,
+
+    /// Permit downloading an older release than the current one
+    #[arg(long)]
+    pub allow_downgrade: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct InstallArgs {
+    /// The package to install: the path `download` reported
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+
+    /// Release channel the package was downloaded from; defaults to the
+    /// channel of the currently installed version
+    #[arg(short = 'c', long, value_enum)]
+    pub channel: Option<ChannelArg>,
+
+    /// Permit installing an older release than the current one
+    #[arg(long)]
+    pub allow_downgrade: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct CheckArgs {
     /// Release channel to check; defaults to the channel of the currently
     /// installed version
@@ -81,4 +124,34 @@ pub struct CheckArgs {
 
 pub fn parse() -> Cli {
     Cli::parse()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_from(args: &[&str]) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(std::iter::once(&"gnosis_vpn-update").chain(args)).map(|cli| cli.command)
+    }
+
+    #[test]
+    fn download_takes_the_update_options() {
+        let Command::Download(args) = parse_from(&["download", "--channel", "snapshot", "--allow-downgrade"]).unwrap()
+        else {
+            panic!("not a download command");
+        };
+        assert!(matches!(args.channel, Some(ChannelArg::Snapshot)));
+        assert!(args.allow_downgrade);
+    }
+
+    #[test]
+    fn install_requires_the_downloaded_file() {
+        let Command::Install(args) = parse_from(&["install", "--file", "/tmp/gnosisvpn.pkg"]).unwrap() else {
+            panic!("not an install command");
+        };
+        assert_eq!(args.file, PathBuf::from("/tmp/gnosisvpn.pkg"));
+        assert!(args.channel.is_none());
+
+        assert!(parse_from(&["install"]).is_err());
+    }
 }

@@ -16,6 +16,13 @@ pub fn download_dir() -> PathBuf {
     Path::new(CACHE_DIR).join("updates")
 }
 
+/// Where an unprivileged `download` run keeps the package until `install` copies it into [`download_dir`].
+#[cfg(target_os = "macos")]
+pub fn user_download_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(Path::new(&home).join("Library/Caches/GnosisVPN/updates"))
+}
+
 #[cfg(target_os = "macos")]
 pub fn attempt_state_path() -> PathBuf {
     Path::new(STATE_DIR).join("last_update_attempt.json")
