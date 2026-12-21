@@ -1158,7 +1158,7 @@ pub(crate) mod install_platform {
     }
 
     pub async fn verify_signature(_path: &Path) -> Result<(), String> {
-        Ok(())
+        Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 
     pub async fn package_version(_path: &Path) -> Result<String, String> {
