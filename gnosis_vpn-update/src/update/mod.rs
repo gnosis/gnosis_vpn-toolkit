@@ -4,12 +4,10 @@
 //! socket IPC. The engine ([`install_engine`]) drives the
 //! download → verify → install pipeline and emits [`UpdateStatus`] on a tokio
 //! mpsc channel; the binary forwards each status to stdout as newline-delimited
-//! JSON (see [`crate::output`]) instead of over a socket.
+//! JSON (see `gnosis_vpn_toolkit_common::output`) instead of over a socket.
 //!
-//! The engine downloads a signed `.pkg`, SHA-256-verifies it, and runs
-//! `installer(8)`. macOS only.
+//! The engine downloads a `.pkg`, verifies its SHA-256 and signature, and runs `installer(8)`. macOS only.
 
-pub mod choices;
 mod download;
 #[cfg(target_os = "macos")]
 pub mod loader;
@@ -28,9 +26,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use crate::manifest::{self, Channel, ChannelRelease};
+use crate::manifest::{self, Channel, ChannelRelease, EndOfLife, Manifest};
 
 /// Shown when there is no install engine. Copied from the app's "How to update"
 /// modal and the installer's apt path — keep the three in step.
@@ -59,55 +57,22 @@ pub enum GateError {
     AlreadyInstalled { candidate: String },
 }
 
-/// Read the currently-installed client version from the version file the
-/// installer writes (see [`paths::installed_version_path`]). Surrounding
-/// whitespace/newline is trimmed; a missing or empty file is an error — the
-/// updater cannot gate already-installed/downgrade without it.
-pub fn read_installed_version(path: &std::path::Path) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read installed version from {}: {e}", path.display()))?;
-    let version = raw.trim();
-    if version.is_empty() {
-        return Err(format!("installed version file {} is empty", path.display()));
+// Kept at this path for the engine's callers; the reader itself is toolkit-wide.
+pub use gnosis_vpn_toolkit_common::package_version::read_installed_version;
+
+/// SemVer 2.0.0 precedence; build metadata is ignored.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    match (semver::Version::parse(a).ok(), semver::Version::parse(b).ok()) {
+        (Some(a), Some(b)) => a.cmp_precedence(&b),
+        // Legacy YYYY.MM.DD+build.HHMMSS is zero-padded, so string order is chronological.
+        (None, None) => a.cmp(b),
+        // Unparseable (legacy, garbage) sorts below every valid version.
+        (a, b) => a.is_some().cmp(&b.is_some()),
     }
-    Ok(version.to_string())
 }
 
-/// Componentwise compare for version-like strings.
-///
-/// Splits on `.`, `-`, and `+`, parses each component as an integer (treating
-/// non-numeric chunks as `0`), and compares left-to-right padding the shorter
-/// list with `0`. Used for app versions ("0.86.0") and date-based snapshot
-/// versions with build metadata ("2026.04.24+build.030921"). Build metadata
-/// after `+` therefore participates in the compare, which matches the
-/// publishing pipeline's intent (newer builds sort higher).
-///
-/// Limitation: does **not** implement semver prerelease ordering (`-rc1` <
-/// release). If the publishing pipeline ever adopts that style, swap this
-/// for the `semver` crate.
-pub fn compare_components(a: &str, b: &str) -> Ordering {
-    fn parts(s: &str) -> Vec<u64> {
-        s.split(['.', '-', '+'])
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect()
-    }
-    let a = parts(a);
-    let b = parts(b);
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            Ordering::Less => return Ordering::Less,
-            Ordering::Greater => return Ordering::Greater,
-            Ordering::Equal => {}
-        }
-    }
-    Ordering::Equal
-}
-
-/// Infer the channel: plain dotted-numeric is stable, an `experimental` segment
-/// experimental, anything else snapshot. Match segments — `+` is slugged to `-`.
+/// Infer the channel: plain `X.Y.Z` is stable, an `experimental` segment experimental,
+/// anything else (prerelease, timestamp, build metadata) snapshot; `+` is slugged to `-`.
 pub fn channel_of_version(version: &str) -> Channel {
     if version.split(['.', '-', '+']).any(|part| part == EXPERIMENTAL_SEGMENT) {
         return Channel::Experimental;
@@ -126,6 +91,20 @@ pub fn channel_of_version(version: &str) -> Channel {
 /// The version segment the publishing pipeline appends to experimental builds.
 const EXPERIMENTAL_SEGMENT: &str = "experimental";
 
+/// The earliest-ending EOL entry covering `current_version`, if any. Entries come
+/// from the installed version's own channel, since they use its version scheme.
+pub fn end_of_life_for(manifest: &Manifest, current_version: &str) -> Option<EndOfLife> {
+    let channel = channel_of_version(current_version);
+    manifest
+        .pick(channel)?
+        .end_of_life
+        .iter()
+        .filter(|eol| channel_of_version(&eol.version) == channel)
+        .filter(|eol| compare_versions(current_version, &eol.version) != Ordering::Greater)
+        .min_by_key(|eol| eol.ends_at)
+        .cloned()
+}
+
 /// Validate a candidate release against the installed version. Cross-channel
 /// switches skip every gate (incomparable schemes); `min_os_version` is not read.
 pub fn ensure_installable(
@@ -134,12 +113,12 @@ pub fn ensure_installable(
     target_channel: Channel,
     allow_downgrade: bool,
 ) -> Result<Ordering, GateError> {
-    let ordering = compare_components(&release.version, current_app_version);
+    let ordering = compare_versions(&release.version, current_app_version);
     if channel_of_version(current_app_version) != target_channel {
         return Ok(ordering);
     }
 
-    if compare_components(current_app_version, &release.min_app_version) == Ordering::Less {
+    if compare_versions(current_app_version, &release.min_app_version) == Ordering::Less {
         return Err(GateError::AppTooOld {
             current: current_app_version.to_string(),
             required: release.min_app_version.clone(),
@@ -180,15 +159,14 @@ impl std::fmt::Display for UpdateStage {
     }
 }
 
-/// Streaming status emitted by the install engine. Deliberately coarse phase
-/// markers — no byte-level progress — so the app can render a simple, stable
-/// UI. The engine streams `Checking → Downloading → Installing` then a terminal
-/// `Completed`/`Failed`.
+/// Streaming status emitted by the install engine: phase markers
+/// `Checking → Downloading → Installing`, then a terminal `Completed`/`Failed`.
+/// `DownloadProgress` lines follow `Downloading`, one per whole percent.
 ///
-/// There is intentionally no download byte counter. Rich release info (target
-/// version, notes, size) is available from the separate `check-update` command
-/// ([`CheckOutcome::Available`]), not from this stream. The download-finished
-/// moment is signalled by the arrival of `Installing`.
+/// Rich release info (target version, notes, size) is available from the
+/// separate `check-update` command ([`CheckOutcome::Available`]), not from
+/// this stream. The download-finished moment is signalled by the arrival of
+/// `Installing`.
 ///
 /// Serialized to stdout as one JSON object per line.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,6 +175,8 @@ pub enum UpdateStatus {
     Checking,
     /// The update download has started.
     Downloading,
+    /// Its own variant so a consumer that predates it still parses `Downloading`.
+    DownloadProgress { percent: u8 },
     /// Download finished; the platform installer is now running.
     Installing,
     /// Terminal success — the newly installed version.
@@ -222,6 +202,7 @@ impl std::fmt::Display for UpdateStatus {
         match self {
             UpdateStatus::Checking => f.write_str("checking for updates"),
             UpdateStatus::Downloading => f.write_str("downloading update"),
+            UpdateStatus::DownloadProgress { percent } => write!(f, "downloading update: {percent}%"),
             UpdateStatus::Installing => f.write_str("installing update"),
             UpdateStatus::Completed { new_version } => write!(f, "completed: {new_version}"),
             UpdateStatus::Failed { stage, error } => write!(f, "failed at {stage}: {error}"),
@@ -240,8 +221,11 @@ pub enum CheckOutcome {
         current: String,
         release: Box<ChannelRelease>,
     },
-    NoReleaseForChannel(Channel),
-    VpnNotConnected,
+    /// Names `current` like the two above, so a consumer can tell when the verdict went stale.
+    NoReleaseForChannel {
+        current: String,
+        channel: Channel,
+    },
     IntegrityError(String),
     Error(String),
 }
@@ -254,6 +238,9 @@ pub struct CheckResult {
     /// from the installed version (see [`channel_of_version`]).
     pub channel: Channel,
     pub outcome: CheckOutcome,
+    /// Present only when the installed version is covered, see [`end_of_life_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_of_life: Option<EndOfLife>,
     /// `default` is required alongside `skip_serializing_if` so the type still
     /// deserializes when the key is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,53 +249,53 @@ pub struct CheckResult {
 
 impl std::fmt::Display for CheckResult {
     /// The decision, the installed package version and the channel it was
-    /// checked on — plus the chosen channel's changelog when one is offered.
+    /// checked on — plus the end of life when the installed version is covered,
+    /// and the chosen channel's changelog when one is offered.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.outcome {
             CheckOutcome::Available { current, release } => {
                 writeln!(f, "Update needed to {}", release.version)?;
                 writeln!(f, "Current installed version: {current}")?;
-                write!(f, "Channel: {}", self.channel.title())?;
-                // Only stable carries notes today; an empty label reads as a bug.
-                let notes = release.release_notes.trim();
-                if !notes.is_empty() {
-                    write!(f, "\nChangelog: {notes}")?;
-                }
-                Ok(())
+                write!(f, "Channel: {}", self.channel.title())
             }
             CheckOutcome::UpToDate { current } => {
                 writeln!(f, "Currently on latest version")?;
                 writeln!(f, "Current installed version: {current}")?;
                 write!(f, "Channel: {}", self.channel.title())
             }
-            CheckOutcome::NoReleaseForChannel(channel) => {
-                write!(f, "No release published on {}", channel.title())
+            CheckOutcome::NoReleaseForChannel { current, channel } => {
+                writeln!(f, "No release published on {}", channel.title())?;
+                write!(f, "Current installed version: {current}")
             }
-            CheckOutcome::VpnNotConnected => f.write_str("VPN not connected — pass --force to bypass"),
             CheckOutcome::IntegrityError(e) => write!(f, "Integrity error: {e}"),
             CheckOutcome::Error(e) => write!(f, "Error: {e}"),
+        }?;
+        // Ahead of the changelog, which can run to many lines.
+        if let Some(eol) = &self.end_of_life {
+            write!(f, "\nEnd of life: {}", eol.ends_at)?;
+            if !eol.reason.trim().is_empty() {
+                write!(f, "\nReason: {}", eol.reason.trim())?;
+            }
         }
+        if let CheckOutcome::Available { release, .. } = &self.outcome {
+            // Only stable carries notes today; an empty label reads as a bug.
+            let notes = release.release_notes.trim();
+            if !notes.is_empty() {
+                write!(f, "\nChangelog: {notes}")?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Decide whether `channel` has an update over `current_version`; needs the VPN
-/// unless `force`. The whole manifest rides along on every fetched outcome.
-pub async fn check(
-    client: &Client,
-    channel: Channel,
-    current_version: &str,
-    socket_path: &std::path::Path,
-    force: bool,
-) -> CheckResult {
+/// Decide whether `channel` has an update over `current_version`; the VPN is the caller's call.
+pub async fn check(client: &Client, channel: Channel, current_version: &str) -> CheckResult {
     let bare = |outcome| CheckResult {
         channel,
         outcome,
+        end_of_life: None,
         manifest: None,
     };
-
-    if !force && crate::vpn_status::ensure_connected(socket_path).await.is_err() {
-        return bare(CheckOutcome::VpnNotConnected);
-    }
 
     let manifest = match manifest::download(client, channel).await {
         Ok(m) => m,
@@ -319,7 +306,10 @@ pub async fn check(
     // `pick` borrows `manifest`; cloning the candidate ends that borrow so the
     // whole manifest can be moved into the result below.
     let outcome = match manifest.pick(channel).cloned() {
-        None => CheckOutcome::NoReleaseForChannel(channel),
+        None => CheckOutcome::NoReleaseForChannel {
+            current: current_version.to_string(),
+            channel,
+        },
         Some(release) => match ensure_installable(&release, current_version, channel, false) {
             Ok(_) => CheckOutcome::Available {
                 current: current_version.to_string(),
@@ -337,6 +327,7 @@ pub async fn check(
     CheckResult {
         channel,
         outcome,
+        end_of_life: end_of_life_for(&manifest, current_version),
         manifest: Some(manifest),
     }
 }
@@ -358,10 +349,6 @@ pub struct EngineInput {
     pub attempt_state_path: Option<PathBuf>,
     /// Optional audit log path; appended to on every terminal status.
     pub audit_log_path: Option<PathBuf>,
-    /// Bypass the VPN-connected gate. False in production.
-    pub skip_vpn_check: bool,
-    /// Socket path for the VPN-connected check.
-    pub socket_path: PathBuf,
 }
 
 /// Spawn the install engine task and return an `mpsc::Receiver` that yields
@@ -370,8 +357,8 @@ pub struct EngineInput {
 /// The engine emits this coarse sequence:
 /// 1. `Checking` → resolve what to install (manifest fetch + integrity; SHA
 ///    only for now, PGP TODO)
-/// 2. `Downloading` → the `.pkg` download has started, followed by a silent
-///    SHA-256 verify
+/// 2. `Downloading` → the `.pkg` download has started, then `DownloadProgress`
+///    per whole percent, followed by a silent SHA-256 and pkg signature verify
 /// 3. `Installing` → download finished, `installer(8)` running
 /// 4. terminal `Completed { new_version }`
 ///
@@ -415,11 +402,6 @@ async fn drive_engine(
 ) -> Result<EngineOutcome, (UpdateStage, String)> {
     let _ = tx.send(UpdateStatus::Checking).await;
 
-    if !input.skip_vpn_check {
-        crate::vpn_status::ensure_connected(&input.socket_path)
-            .await
-            .map_err(|e| (UpdateStage::Check, e.to_string()))?;
-    }
     let manifest = manifest::download(&input.client, input.channel)
         .await
         .map_err(|e| (UpdateStage::Check, e.to_string()))?;
@@ -441,7 +423,7 @@ async fn drive_engine(
 
     let _ = tx.send(UpdateStatus::Downloading).await;
 
-    let artifact_path = download_artifact(input, &release)
+    let artifact_path = download_artifact(input, &release, tx)
         .await
         .map_err(|e| (UpdateStage::Download, e.to_string()))?;
 
@@ -452,12 +434,12 @@ async fn drive_engine(
         .await
         .map_err(|e| (UpdateStage::Verify, e))?;
 
-    // Pin the installer choices *before* showing the loader so a failure here
-    // never leaves the window up, and the show→dismiss span below stays a
-    // straight line with no early return.
-    let choice_changes_path = write_choice_changes(&choices::InstallerChoices::detect(), &input.download_dir)
-        .await
-        .map_err(|e| (UpdateStage::Install, e))?;
+    // installer(8) skips Gatekeeper, so an unsigned pkg would install as root.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = install_platform::verify_signature(&artifact_path).await {
+        remove_leftover(&artifact_path).await;
+        return Err((UpdateStage::Verify, e));
+    }
 
     // From here on the install must run to completion: on an app-triggered
     // update the pkg preinstall kills the app that spawned this process and
@@ -482,7 +464,7 @@ async fn drive_engine(
     #[cfg(target_os = "macos")]
     let aside = self_update::rename_aside();
 
-    let install_result = install_platform::install(&artifact_path, choice_changes_path.as_deref()).await;
+    let install_result = install_platform::install(&artifact_path).await;
 
     // Dismiss as soon as installer(8) returns: on CLI installs the postinstall
     // relaunches the app *mid-postinstall* — before installer(8) even exits —
@@ -496,41 +478,21 @@ async fn drive_engine(
     // binary) — which is why `install_result` is not `?`-ed until after it.
     #[cfg(target_os = "macos")]
     let updater_version = self_update::finish(aside, install_result.is_ok()).await;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     let updater_version = None;
 
     install_result.map_err(|e| (UpdateStage::Install, e))?;
+    // The download is cache: nothing reads it after a successful install.
+    remove_leftover(&artifact_path).await;
     Ok(EngineOutcome {
         version: release.version.clone(),
         updater_version,
     })
 }
 
-/// Write the choice-changes plist pinning the installed network/loglevel
-/// selections into `dir` and return its path, so the pkg's default choices
-/// (jura, debug) don't flip them on a CLI install — see `choices`. `None`
-/// (with a warning) when no installed selection was detected.
-async fn write_choice_changes(
-    installed: &choices::InstallerChoices,
-    dir: &std::path::Path,
-) -> Result<Option<PathBuf>, String> {
-    match installed.to_choice_changes_xml() {
-        Some(xml) => {
-            tracing::info!(
-                network = ?installed.network,
-                loglevel = ?installed.loglevel,
-                "pinning installer choices to the installed selection"
-            );
-            let path = dir.join("choice_changes.xml");
-            tokio::fs::write(&path, xml)
-                .await
-                .map_err(|e| format!("cannot write installer choice changes: {e}"))?;
-            Ok(Some(path))
-        }
-        None => {
-            tracing::warn!("no installed network/loglevel selection detected; installer defaults apply");
-            Ok(None)
-        }
+async fn remove_leftover(path: &std::path::Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        tracing::debug!(path = %path.display(), error = %e, "cannot remove install leftover");
     }
 }
 
@@ -604,7 +566,31 @@ fn safe_artifact_filename(url: &url::Url) -> Option<String> {
     }
 }
 
-async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Result<PathBuf, DownloadError> {
+/// Whole percent of a non-zero `total_bytes` downloaded.
+fn download_percent(bytes_done: u64, total_bytes: u64) -> u8 {
+    (bytes_done.saturating_mul(100) / total_bytes).min(100) as u8
+}
+
+/// Turns the download's byte count into one status per new whole percent, until the download drops its sender.
+/// A slow consumer delays these statuses, never the download: the watch keeps only the latest count.
+async fn report_progress(mut bytes: watch::Receiver<u64>, total_bytes: u64, tx: mpsc::Sender<UpdateStatus>) {
+    let mut last_percent = None;
+    while bytes.changed().await.is_ok() {
+        let percent = download_percent(*bytes.borrow_and_update(), total_bytes);
+        if last_percent.replace(percent) == Some(percent) {
+            continue;
+        }
+        if tx.send(UpdateStatus::DownloadProgress { percent }).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn download_artifact(
+    input: &EngineInput,
+    release: &ChannelRelease,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<PathBuf, DownloadError> {
     // The privileged updater must never fetch the artifact over cleartext.
     // Manifest PGP verification is currently disabled, so an http:// URL would
     // leave the SHA256 check as the sole integrity control over an exposed
@@ -653,15 +639,24 @@ async fn download_artifact(input: &EngineInput, release: &ChannelRelease) -> Res
     // connection drops. fetch_with_resume retries and continues via HTTP Range
     // requests instead of failing on the first drop; on error the partial file
     // is removed so a re-run starts fresh (no cross-run resume).
-    let bytes_done = match download::fetch_with_resume(
+    let (progress, bytes) = watch::channel(0);
+    // No size in the manifest, no percent to report.
+    let reporter = (expected != 0).then(|| tokio::spawn(report_progress(bytes, expected, tx.clone())));
+    let fetched = download::fetch_with_resume(
         &input.client,
         &release.download_url,
         &mut file,
         expected,
         &download::RetryPolicy::PROD,
+        &progress,
     )
-    .await
-    {
+    .await;
+    drop(progress);
+    // Awaited so the last percent precedes `Installing`.
+    if let Some(reporter) = reporter {
+        let _ = reporter.await;
+    }
+    let bytes_done = match fetched {
         Ok(n) => n,
         Err(e) => {
             drop(file);
@@ -704,32 +699,40 @@ async fn verify_sha256(path: &std::path::Path, release: &ChannelRelease) -> Resu
     Ok(())
 }
 
+/// Team ID of the Developer ID Installer certificate that signs our pkgs.
+#[cfg(any(target_os = "macos", test))]
+const SIGNING_TEAM_ID: &str = "ZKG876RKJ8";
+
+/// Accept a `pkgutil --check-signature` report only if notarized with our Developer ID Installer leaf.
+#[cfg(any(target_os = "macos", test))]
+fn check_signature_report(report: &str) -> Result<(), String> {
+    let lines: Vec<&str> = report.lines().map(str::trim).collect();
+    let is_signed = lines.contains(&"Status: signed by a developer certificate issued by Apple for distribution");
+    let is_notarized = lines.contains(&"Notarization: trusted by the Apple notary service");
+    // Only the leaf ("1.") counts: the team ID on any other chain line proves nothing.
+    let expected_leaf_suffix = format!("({SIGNING_TEAM_ID})");
+    let is_our_installer_cert = lines
+        .iter()
+        .any(|l| l.starts_with("1. Developer ID Installer: ") && l.ends_with(&expected_leaf_suffix));
+
+    let problem = if !is_signed {
+        "pkg is not signed for distribution"
+    } else if !is_notarized {
+        "pkg is not notarized"
+    } else if !is_our_installer_cert {
+        "pkg leaf certificate is not our Developer ID Installer"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{problem} (team {SIGNING_TEAM_ID}): {}", report.trim()))
+}
+
 /// Best-effort free-space probe using `statvfs(3)` on Unix. Returns `None` if
 /// the call fails — callers should treat that as "skip the check" rather than
 /// blocking the install.
-// statvfs field widths differ per platform (on macOS `f_bavail` is u32 and
-// `f_frsize` u64, elsewhere both may already be u64), so one of the two casts
-// below is always "unnecessary" for the current target — keep both for
-// portability and overflow-free multiplication.
-#[allow(clippy::unnecessary_cast)]
 fn free_bytes(path: &std::path::Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(c.as_ptr(), &mut buf) };
-        if rc != 0 {
-            return None;
-        }
-        Some(buf.f_bavail as u64 * buf.f_frsize as u64)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    let stats = rustix::fs::statvfs(path).ok()?;
+    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 
 /// Persisted so a crash mid-install can be recorded. Written on every terminal
@@ -790,11 +793,6 @@ pub(crate) mod install_platform {
 
     /// Spawn `installer(8)` for the downloaded `.pkg` and wait for it to exit.
     ///
-    /// `choice_changes` is an optional choice-changes plist passed via
-    /// `-applyChoiceChangesXML` to pin the distribution package's choices
-    /// (network, log level) to the installed selection instead of the
-    /// package defaults (see [`super::choices`]).
-    ///
     /// The process should be ready to exit immediately after this returns: the
     /// postinstall reloads launchd which respawns the new binary.
     ///
@@ -807,15 +805,13 @@ pub(crate) mod install_platform {
     /// `audit_log`, the terminal NDJSON emit) must not re-read or re-exec
     /// this process's own binary; the only deliberate exec afterwards is
     /// `self_update::finish` probing the NEW on-disk binary's `version`.
-    pub async fn install(path: &Path, choice_changes: Option<&Path>) -> Result<(), String> {
+    pub async fn install(path: &Path) -> Result<(), String> {
         use std::process::Stdio;
         use std::time::Duration;
 
         let mut command = Command::new("installer");
+        // No choice pinning: the pkg's startSelected() restores the previous picks from installed.plist.
         command.arg("-pkg").arg(path).arg("-target").arg("/");
-        if let Some(changes) = choice_changes {
-            command.arg("-applyChoiceChangesXML").arg(changes);
-        }
 
         // Wait for the CHILD to exit, not for pipe EOF (`output()` waits for
         // the latter): anything the install scripts leave behind holding a
@@ -863,6 +859,21 @@ pub(crate) mod install_platform {
         }
     }
 
+    /// Reject the pkg unless `pkgutil` reports our notarized Developer ID Installer signature.
+    pub async fn verify_signature(path: &Path) -> Result<(), String> {
+        let output = Command::new("/usr/sbin/pkgutil")
+            .arg("--check-signature")
+            .arg(path)
+            .output()
+            .await
+            .map_err(|e| format!("pkgutil spawn failed: {e}"))?;
+        let report = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            return Err(format!("pkgutil exited with {}: {}", output.status, report.trim()));
+        }
+        super::check_signature_report(&report)
+    }
+
     /// Read `pipe` to a lossy string in the background so the child never
     /// stalls on a full pipe. The task is detached: if a stray fd-holder
     /// keeps the pipe open past the child's exit, `install`'s drain cap
@@ -882,13 +893,12 @@ pub(crate) mod install_platform {
     }
 }
 
-/// Stand-in for platforms with no install engine: unreachable (the CLI refuses
-/// first), but `drive_engine` calls `install` unconditionally.
-#[cfg(not(target_os = "macos"))]
+/// Unreachable on Linux (the CLI refuses first), but `drive_engine` calls `install` unconditionally.
+#[cfg(target_os = "linux")]
 pub(crate) mod install_platform {
     use std::path::Path;
 
-    pub async fn install(_path: &Path, _choice_changes: Option<&Path>) -> Result<(), String> {
+    pub async fn install(_path: &Path) -> Result<(), String> {
         Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 }
@@ -910,6 +920,7 @@ mod tests {
             release_notes: String::new(),
             min_os_version: min_os.to_string(),
             min_app_version: min_app.to_string(),
+            end_of_life: Vec::new(),
         }
     }
 
@@ -937,6 +948,7 @@ mod tests {
                 current: "0.77.0".to_string(),
                 release: Box::new(stable.clone()),
             },
+            end_of_life: None,
             manifest: Some(manifest_with(Some(stable), Some(snapshot))),
         }
     }
@@ -946,76 +958,45 @@ mod tests {
     }
 
     #[test]
-    fn read_installed_version_trims_and_rejects_missing_or_empty() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("gnosis_vpn-update-test-version-{}.txt", std::process::id()));
+    fn compare_versions_follows_semver_precedence() {
+        let less_than = [
+            ("0.86.0", "0.86.1"),
+            ("1.0.0-alpha.1", "1.0.0-beta.1"),
+            ("1.0.0-beta.1", "1.0.0-rc.1"),
+            ("1.0.0-rc.1", "1.0.0"),
+            ("1.0.0-rc.2", "1.0.0-rc.10"),
+            ("1.0.1-0.20261117010203", "1.0.1-0.20261118010203"),
+            ("1.0.1-0.20261118010203", "1.0.1-alpha.1"),
+            ("1.1.0-rc.1", "1.1.0-rc.1.20261120010203"),
+            ("1.1.0-rc.1.20261120010203", "1.1.0-rc.2"),
+            ("2026.04.24+build.030921", "1.0.1-0.20261117010203"),
+            ("2026.04.24+build.030921", "2026.04.25+build.000001"),
+            ("2026.08.17+build.122640", "2026.08.18+build.000001"),
+        ];
+        for (lower, higher) in less_than {
+            assert_eq!(compare_versions(lower, higher), Ordering::Less, "{lower} < {higher}");
+            assert_eq!(compare_versions(higher, lower), Ordering::Greater, "{higher} > {lower}");
+        }
 
-        std::fs::write(&path, "0.91.1\n").unwrap();
-        assert_eq!(read_installed_version(&path).unwrap(), "0.91.1");
-
-        std::fs::write(&path, "  \n").unwrap();
-        assert!(read_installed_version(&path).unwrap_err().contains("empty"));
-
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_installed_version(&path).unwrap_err().contains("cannot read"));
-    }
-
-    #[tokio::test]
-    async fn write_choice_changes_writes_xml_and_returns_its_path() {
-        let dir = std::env::temp_dir().join(format!("gnosis_vpn-update-test-choices-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let installed = choices::InstallerChoices {
-            network: Some("rotsee".to_string()),
-            loglevel: Some("info".to_string()),
-        };
-        let path = write_choice_changes(&installed, &dir).await.unwrap().unwrap();
-        assert_eq!(path, dir.join("choice_changes.xml"));
-        let xml = std::fs::read_to_string(&path).unwrap();
-        assert!(xml.contains("rotsee"));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_choice_changes_is_none_without_installed_selection_and_errs_on_bad_dir() {
-        let no_selection = choices::InstallerChoices::default();
-        assert_eq!(
-            write_choice_changes(&no_selection, &std::env::temp_dir())
-                .await
-                .unwrap(),
-            None
-        );
-
-        let installed = choices::InstallerChoices {
-            network: Some("rotsee".to_string()),
-            loglevel: None,
-        };
-        let missing_dir = std::env::temp_dir().join(format!("gnosis_vpn-update-test-nodir-{}", std::process::id()));
-        let err = write_choice_changes(&installed, &missing_dir).await.unwrap_err();
-        assert!(err.contains("cannot write installer choice changes"));
-    }
-
-    #[test]
-    fn compare_components_handles_app_and_snapshot_versions() {
-        assert_eq!(compare_components("0.86.1", "0.86.0"), Ordering::Greater);
-        assert_eq!(compare_components("0.86.0", "0.86.0"), Ordering::Equal);
-        assert_eq!(compare_components("0.85.0", "0.86.0"), Ordering::Less);
-        // date-based snapshot version with build metadata (per the fixtures)
-        assert_eq!(
-            compare_components("2026.04.24+build.030922", "2026.04.24+build.030921"),
-            Ordering::Greater,
-        );
-        assert_eq!(
-            compare_components("2026.04.25+build.000001", "2026.04.24+build.999999"),
-            Ordering::Greater,
-        );
+        let equal = [
+            ("0.86.0", "0.86.0"),
+            ("1.0.0+pr.5", "1.0.0+pr.6"),
+            ("1.0.0+pr.5", "1.0.0+commit.abc1234"),
+            ("2026.04.24+build.030921", "2026.04.24+build.030921"),
+        ];
+        for (a, b) in equal {
+            assert_eq!(compare_versions(a, b), Ordering::Equal, "{a} == {b}");
+        }
     }
 
     #[test]
     fn channel_of_version_detects_snapshot_build_metadata() {
         assert_eq!(channel_of_version("0.91.1"), Channel::Stable);
+        assert_eq!(channel_of_version("1.0.0"), Channel::Stable);
+        assert_eq!(channel_of_version("1.0.1-0.20261117010203"), Channel::Snapshot);
+        assert_eq!(channel_of_version("1.1.0-rc.1.20261120010203"), Channel::Snapshot);
+        assert_eq!(channel_of_version("1.0.0-alpha.1"), Channel::Snapshot);
+        assert_eq!(channel_of_version("1.0.0+pr.5"), Channel::Snapshot);
         assert_eq!(channel_of_version("2026.06.06+build.000005"), Channel::Snapshot);
         // Registry-slugged forms replace `+` with `-`; still not stable.
         assert_eq!(channel_of_version("2026.06.06-build.000005"), Channel::Snapshot);
@@ -1036,6 +1017,7 @@ mod tests {
                 current: "2026.06.06+build.000005".to_string(),
                 release: Box::new(rel),
             },
+            end_of_life: None,
             manifest: None,
         };
         assert_eq!(
@@ -1057,6 +1039,7 @@ mod tests {
                 current: "2026.06.06+build.000005".to_string(),
                 release: Box::new(release("2026.09.20+build.012829", "0.77.0", "14.0")),
             },
+            end_of_life: None,
             manifest: None,
         };
         assert!(!r.to_string().contains("Changelog"), "got: {r}");
@@ -1069,6 +1052,7 @@ mod tests {
             outcome: CheckOutcome::UpToDate {
                 current: "0.95.0".to_string(),
             },
+            end_of_life: None,
             manifest: None,
         };
         assert_eq!(
@@ -1080,10 +1064,18 @@ mod tests {
 
         let no_release = CheckResult {
             channel: Channel::Experimental,
-            outcome: CheckOutcome::NoReleaseForChannel(Channel::Experimental),
+            outcome: CheckOutcome::NoReleaseForChannel {
+                current: "2026.08.01+build.000001.experimental".to_string(),
+                channel: Channel::Experimental,
+            },
+            end_of_life: None,
             manifest: None,
         };
-        assert_eq!(no_release.to_string(), "No release published on Experimental");
+        assert_eq!(
+            no_release.to_string(),
+            "No release published on Experimental\n\
+             Current installed version: 2026.08.01+build.000001.experimental",
+        );
     }
 
     #[test]
@@ -1130,23 +1122,46 @@ mod tests {
         // On snapshot, switching to stable is always allowed — even to a
         // release that would compare as a downgrade or already-installed.
         let r = release("0.85.0", "0.80.0", "0.0");
-        assert!(ensure_installable(&r, "2026.06.06+build.000005", Channel::Stable, false).is_ok());
+        assert!(ensure_installable(&r, "1.0.1-0.20260606000005", Channel::Stable, false).is_ok());
 
         // On stable, switching to snapshot is likewise ungated, including the
         // min-app gate (its version scheme is incomparable across channels).
-        let r = release("2026.06.06+build.000005", "2026.01.01+build.000001", "0.0");
+        let r = release("1.0.1-0.20260606000005", "1.0.1-0.20260101000001", "0.0");
         assert!(ensure_installable(&r, "0.86.0", Channel::Snapshot, false).is_ok());
     }
 
     #[test]
     fn ensure_installable_gates_within_snapshot_channel() {
-        let r = release("2026.06.06+build.000005", "0.0", "0.0");
-        let err = ensure_installable(&r, "2026.06.06+build.000005", Channel::Snapshot, false).unwrap_err();
+        let r = release("1.0.1-0.20260606000005", "0.0.0", "0.0");
+        let err = ensure_installable(&r, "1.0.1-0.20260606000005", Channel::Snapshot, false).unwrap_err();
         assert!(matches!(err, GateError::AlreadyInstalled { .. }));
-        let err = ensure_installable(&r, "2026.07.01+build.000001", Channel::Snapshot, false).unwrap_err();
+        let err = ensure_installable(&r, "1.0.1-0.20260701000001", Channel::Snapshot, false).unwrap_err();
         assert!(matches!(err, GateError::Downgrade { .. }));
-        let ord = ensure_installable(&r, "2026.05.01+build.000009", Channel::Snapshot, false).unwrap();
+        let ord = ensure_installable(&r, "1.0.1-0.20260501000009", Channel::Snapshot, false).unwrap();
         assert_eq!(ord, Ordering::Greater);
+
+        // A final release is never a downgrade from its own prerelease snapshots.
+        let r = release("1.0.0", "0.0.0", "0.0");
+        let ord = ensure_installable(&r, "1.0.0-rc.3.20261110010203", Channel::Snapshot, false).unwrap();
+        assert_eq!(ord, Ordering::Greater);
+    }
+
+    #[test]
+    fn snapshot_fixture_in_semver_form_gates_by_precedence() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/linux-amd64-semver-snapshot.json"
+        );
+        let manifest: Manifest = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let snapshot = manifest.pick(Channel::Snapshot).unwrap();
+
+        let ord = ensure_installable(snapshot, "1.0.1-0.20261116010203", Channel::Snapshot, false).unwrap();
+        assert_eq!(ord, Ordering::Greater);
+        let err = ensure_installable(snapshot, "1.0.1-alpha.1", Channel::Snapshot, false).unwrap_err();
+        assert!(matches!(err, GateError::Downgrade { .. }));
+        // Legacy hosts sort below min_app_version and reinstall by hand.
+        let err = ensure_installable(snapshot, "2026.04.24+build.030921", Channel::Snapshot, false).unwrap_err();
+        assert!(matches!(err, GateError::AppTooOld { .. }));
     }
 
     #[test]
@@ -1209,6 +1224,40 @@ mod tests {
     }
 
     #[test]
+    fn download_percent_floors_and_caps() {
+        assert_eq!(download_percent(0, 1000), 0);
+        assert_eq!(download_percent(999, 1000), 99);
+        assert_eq!(download_percent(1000, 1000), 100);
+        assert_eq!(download_percent(1500, 1000), 100);
+    }
+
+    #[tokio::test]
+    async fn report_progress_sends_each_new_percent_and_the_final_count() {
+        let (progress, bytes) = watch::channel(0);
+        let (tx, mut rx) = mpsc::channel(8);
+        let reporter = tokio::spawn(report_progress(bytes, 1000, tx));
+
+        let mut percents = Vec::new();
+        for bytes_done in [340, 345, 0] {
+            progress.send_replace(bytes_done);
+            if bytes_done != 345 {
+                let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await else {
+                    panic!("no progress status");
+                };
+                percents.push(percent);
+            }
+        }
+        progress.send_replace(1000);
+        drop(progress);
+        reporter.await.expect("reporter");
+        while let Some(UpdateStatus::DownloadProgress { percent }) = rx.recv().await {
+            percents.push(percent);
+        }
+
+        assert_eq!(percents, [34, 0, 100]);
+    }
+
+    #[test]
     fn update_status_roundtrips_through_json() {
         // Unit phase markers serialize as a bare tag string.
         let j = serde_json::to_string(&UpdateStatus::Downloading).expect("ser");
@@ -1217,6 +1266,14 @@ mod tests {
             serde_json::from_str::<UpdateStatus>(&j).expect("de"),
             UpdateStatus::Downloading
         ));
+
+        let progress = UpdateStatus::DownloadProgress { percent: 34 };
+        assert_eq!(
+            serde_json::to_string(&progress).expect("ser"),
+            r#"{"DownloadProgress":{"percent":34}}"#
+        );
+        assert!(!progress.is_terminal());
+        assert_eq!(progress.to_string(), "downloading update: 34%");
 
         // A data-carrying terminal variant round-trips its payload.
         let c = UpdateStatus::Completed {
@@ -1301,6 +1358,7 @@ mod tests {
             outcome: CheckOutcome::UpToDate {
                 current: "0.78.0".to_string(),
             },
+            end_of_life: None,
             manifest: Some(manifest_with(Some(stable.clone()), Some(snapshot))),
         };
         let v = json_of(&up_to_date);
@@ -1313,12 +1371,20 @@ mod tests {
         // An empty channel still fetched a manifest, so it still reports one.
         let no_release = CheckResult {
             channel: Channel::Snapshot,
-            outcome: CheckOutcome::NoReleaseForChannel(Channel::Snapshot),
+            outcome: CheckOutcome::NoReleaseForChannel {
+                current: "2026.04.20+build.000001".to_string(),
+                channel: Channel::Snapshot,
+            },
+            end_of_life: None,
             manifest: Some(manifest_with(Some(stable), None)),
         };
         let v = json_of(&no_release);
         assert_eq!(v["channel"], "snapshot");
-        assert_eq!(v["outcome"]["NoReleaseForChannel"], "snapshot");
+        assert_eq!(v["outcome"]["NoReleaseForChannel"]["channel"], "snapshot");
+        assert_eq!(
+            v["outcome"]["NoReleaseForChannel"]["current"],
+            "2026.04.20+build.000001"
+        );
         assert!(v["manifest"]["channels"]["stable"].is_object());
         assert!(v["manifest"]["channels"]["snapshot"].is_null());
     }
@@ -1326,13 +1392,13 @@ mod tests {
     #[test]
     fn check_result_omits_manifest_when_fetch_failed() {
         for outcome in [
-            CheckOutcome::VpnNotConnected,
             CheckOutcome::IntegrityError("boom".to_string()),
             CheckOutcome::Error("boom".to_string()),
         ] {
             let v = json_of(&CheckResult {
                 channel: Channel::Stable,
                 outcome,
+                end_of_life: None,
                 manifest: None,
             });
             assert!(v.get("manifest").is_none(), "manifest key should be absent: {v}");
@@ -1341,10 +1407,11 @@ mod tests {
         // The outcome variants keep the shapes they had before `CheckResult`.
         let v = json_of(&CheckResult {
             channel: Channel::Stable,
-            outcome: CheckOutcome::VpnNotConnected,
+            outcome: CheckOutcome::Error("boom".to_string()),
+            end_of_life: None,
             manifest: None,
         });
-        assert_eq!(v["outcome"], "VpnNotConnected");
+        assert_eq!(v["outcome"]["Error"], "boom");
     }
 
     #[test]
@@ -1384,13 +1451,13 @@ mod tests {
     #[test]
     fn check_result_display_is_one_line_without_a_manifest() {
         for outcome in [
-            CheckOutcome::VpnNotConnected,
             CheckOutcome::IntegrityError("boom".to_string()),
             CheckOutcome::Error("boom".to_string()),
         ] {
             let rendered = CheckResult {
                 channel: Channel::Stable,
                 outcome,
+                end_of_life: None,
                 manifest: None,
             }
             .to_string();
@@ -1398,10 +1465,261 @@ mod tests {
         }
     }
 
+    fn eol(version: &str, ends_at: &str) -> EndOfLife {
+        EndOfLife {
+            version: version.to_string(),
+            ends_at: ends_at.parse().unwrap(),
+            reason: "legacy endpoints shut down".to_string(),
+        }
+    }
+
+    fn with_eol(mut release: ChannelRelease, entries: Vec<EndOfLife>) -> ChannelRelease {
+        release.end_of_life = entries;
+        release
+    }
+
+    #[test]
+    fn end_of_life_for_matches_only_covered_versions() {
+        let m = manifest_with(
+            Some(with_eol(
+                release("0.95.2", "0.77.0", "14.0"),
+                vec![eol("0.92.0", "2026-10-15T00:00:00Z")],
+            )),
+            Some(with_eol(
+                release("1.0.1-0.20261002070036", "0.77.0", "14.0"),
+                vec![eol("1.0.1-0.20260817122640", "2026-10-15T00:00:00Z")],
+            )),
+        );
+
+        let covered_versions = [
+            "0.92.0",
+            "0.90.1",
+            "1.0.1-0.20260817122640",
+            "1.0.1-0.20260816235959",
+            "1.0.0-rc.3.20260801000000",
+        ];
+        for covered in covered_versions {
+            assert!(end_of_life_for(&m, covered).is_some(), "{covered} should be covered");
+        }
+        let newer_versions = [
+            "0.92.1",
+            "0.95.2",
+            "1.0.1-0.20260817122641",
+            "1.0.1-0.20261002070036",
+            "1.0.1-rc.1",
+        ];
+        for newer in newer_versions {
+            assert_eq!(end_of_life_for(&m, newer), None, "{newer} should not be covered");
+        }
+        assert_eq!(
+            end_of_life_for(&m, "1.0.1-0.20260817122640").unwrap().version,
+            "1.0.1-0.20260817122640",
+        );
+    }
+
+    #[test]
+    fn end_of_life_for_orders_legacy_snapshot_cutoffs() {
+        let m = manifest_with(
+            None,
+            Some(with_eol(
+                release("2026.10.02+build.070036", "0.77.0", "14.0"),
+                vec![eol("2026.08.17+build.122640", "2026-10-15T00:00:00Z")],
+            )),
+        );
+        assert!(end_of_life_for(&m, "2026.08.17+build.122640").is_some());
+        assert!(end_of_life_for(&m, "2026.08.16+build.235959").is_some());
+        assert_eq!(end_of_life_for(&m, "2026.08.18+build.000001"), None);
+    }
+
+    #[test]
+    fn end_of_life_for_picks_the_earliest_covering_entry() {
+        let m = manifest_with(
+            Some(with_eol(
+                release("0.95.2", "0.77.0", "14.0"),
+                vec![
+                    eol("0.92.0", "2026-12-01T00:00:00Z"),
+                    eol("0.93.0", "2026-11-01T00:00:00Z"),
+                    // ends first, but 0.85.0 is above it
+                    eol("0.80.0", "2026-10-01T00:00:00Z"),
+                ],
+            )),
+            None,
+        );
+        assert_eq!(
+            end_of_life_for(&m, "0.85.0"),
+            Some(eol("0.93.0", "2026-11-01T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn end_of_life_for_ignores_other_schemes_and_missing_entries() {
+        // A snapshot-scheme entry sorts above every stable version; it must not match.
+        let mixed = manifest_with(
+            Some(with_eol(
+                release("0.95.2", "0.77.0", "14.0"),
+                vec![eol("2026.08.17+build.122640", "2026-10-15T00:00:00Z")],
+            )),
+            None,
+        );
+        assert_eq!(end_of_life_for(&mixed, "0.95.0"), None);
+        // The installed version's channel has no entry at all.
+        assert_eq!(end_of_life_for(&mixed, "2026.08.01+build.000001"), None);
+        assert_eq!(end_of_life_for(&mixed, "2026.08.01+build.000001.experimental"), None);
+        // Schema v1: no lists.
+        let v1 = manifest_with(Some(release("0.95.2", "0.77.0", "14.0")), None);
+        assert_eq!(end_of_life_for(&v1, "0.50.0"), None);
+    }
+
+    #[test]
+    fn v2_manifest_entries_parse_end_of_life() {
+        let m: manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "generated_at": "2026-10-02T07:07:34Z",
+            "channels": {
+                "stable": {
+                    "version": "0.95.2",
+                    "published_at": "2026-10-01T00:00:00Z",
+                    "download_url": "https://download.gnosisvpn.io/stable/gnosisvpn_amd64.deb",
+                    "size_bytes": 28369426,
+                    "sha256": "b839afa4f389249d969f9f2be98720e8d3a3cc6b4f085a1ff54ab312950116fa",
+                    "artifact_signature": "sig",
+                    "release_notes": "",
+                    "min_os_version": "",
+                    "min_app_version": "0.77.0",
+                    "end_of_life": [
+                        { "version": "0.92.0", "ends_at": "2026-10-15T00:00:00Z", "reason": "legacy endpoints shut down" }
+                    ]
+                },
+                "snapshot": null
+            }
+        }))
+        .expect("a v2 manifest must parse");
+        let stable = m.pick(Channel::Stable).expect("stable");
+        assert_eq!(stable.end_of_life, vec![eol("0.92.0", "2026-10-15T00:00:00Z")]);
+    }
+
+    #[test]
+    fn check_result_emits_only_the_covering_end_of_life() {
+        let entries = vec![
+            eol("0.92.0", "2026-10-15T00:00:00Z"),
+            eol("0.60.0", "2026-09-01T00:00:00Z"),
+        ];
+        let stable = with_eol(release("0.95.2", "0.77.0", "14.0"), entries);
+        let manifest = manifest_with(Some(stable.clone()), None);
+        let v = json_of(&CheckResult {
+            channel: Channel::Stable,
+            outcome: CheckOutcome::Available {
+                current: "0.91.0".to_string(),
+                release: Box::new(stable),
+            },
+            end_of_life: end_of_life_for(&manifest, "0.91.0"),
+            manifest: Some(manifest),
+        });
+
+        assert_eq!(v["end_of_life"]["version"], "0.92.0");
+        assert_eq!(v["end_of_life"]["ends_at"], "2026-10-15T00:00:00Z");
+        assert_eq!(v["end_of_life"]["reason"], "legacy endpoints shut down");
+        // The raw lists, including the entry that does not cover 0.91.0, stay off the wire.
+        assert!(v["manifest"]["channels"]["stable"].get("end_of_life").is_none(), "{v}");
+        assert!(v["outcome"]["Available"]["release"].get("end_of_life").is_none(), "{v}");
+        assert!(!v.to_string().contains("0.60.0"), "{v}");
+    }
+
+    #[test]
+    fn plain_check_shows_end_of_life_only_when_covered() {
+        let mut rel = release("0.95.2", "0.77.0", "14.0");
+        rel.release_notes = "fixed the thing".to_string();
+        let mut r = CheckResult {
+            channel: Channel::Stable,
+            outcome: CheckOutcome::Available {
+                current: "0.92.0".to_string(),
+                release: Box::new(rel),
+            },
+            end_of_life: Some(eol("0.92.0", "2026-10-15T00:00:00Z")),
+            manifest: None,
+        };
+        assert_eq!(
+            r.to_string(),
+            "Update needed to 0.95.2\n\
+             Current installed version: 0.92.0\n\
+             Channel: Stable\n\
+             End of life: 2026-10-15 00:00:00 UTC\n\
+             Reason: legacy endpoints shut down\n\
+             Changelog: fixed the thing",
+        );
+
+        r.end_of_life = None;
+        assert!(!r.to_string().contains("End of life"), "{r}");
+
+        let up_to_date = CheckResult {
+            channel: Channel::Stable,
+            outcome: CheckOutcome::UpToDate {
+                current: "0.92.0".to_string(),
+            },
+            end_of_life: Some(eol("0.92.0", "2026-10-15T00:00:00Z")),
+            manifest: None,
+        };
+        assert!(
+            up_to_date
+                .to_string()
+                .ends_with("Channel: Stable\nEnd of life: 2026-10-15 00:00:00 UTC\nReason: legacy endpoints shut down"),
+            "{up_to_date}",
+        );
+    }
+
     #[test]
     fn manual_update_hint_matches_the_app_modal() {
         // Keep in step with gnosis_vpn-app's HowToUpdateModal.tsx.
         assert!(MANUAL_UPDATE_HINT.contains("sudo apt-get update"));
         assert!(MANUAL_UPDATE_HINT.contains("sudo apt-get install -y gnosisvpn"));
+    }
+
+    /// `pkgutil --check-signature` on the 1.1.0 stable pkg.
+    const SIGNED_REPORT: &str = r#"Package "u.pkg":
+   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   Signed with a trusted timestamp on: 2026-11-19 12:44:15 +0000
+   Certificate Chain:
+    1. Developer ID Installer: Gnosis Ltd. (ZKG876RKJ8)
+       Expires: 2027-02-01 22:12:15 +0000
+       ------------------------------------------------------------------------
+    2. Developer ID Certification Authority
+       Expires: 2027-02-01 22:12:15 +0000
+       ------------------------------------------------------------------------
+    3. Apple Root CA
+       Expires: 2035-02-09 21:40:36 +0000
+"#;
+
+    #[test]
+    fn signature_report_accepts_our_notarized_installer_pkg() {
+        assert_eq!(check_signature_report(SIGNED_REPORT), Ok(()));
+    }
+
+    #[test]
+    fn signature_report_rejects_unsigned_and_unnotarized_pkgs() {
+        let unsigned = "Package \"unsigned.pkg\":\n   Status: no signature\n";
+        let err = check_signature_report(unsigned).unwrap_err();
+        assert!(err.starts_with("pkg is not signed for distribution"), "{err}");
+
+        let unnotarized = SIGNED_REPORT.replace("   Notarization: trusted by the Apple notary service\n", "");
+        let err = check_signature_report(&unnotarized).unwrap_err();
+        assert!(err.starts_with("pkg is not notarized"), "{err}");
+    }
+
+    #[test]
+    fn signature_report_rejects_a_foreign_or_wrong_kind_leaf() {
+        let other_team = SIGNED_REPORT.replace("Gnosis Ltd. (ZKG876RKJ8)", "Someone (ABCDE12345)");
+        let application_cert = SIGNED_REPORT.replace("Developer ID Installer:", "Developer ID Application:");
+        let team_only_on_intermediate = other_team.replace(
+            "2. Developer ID Certification Authority",
+            "2. Developer ID Installer: Gnosis Ltd. (ZKG876RKJ8)",
+        );
+        for report in [other_team, application_cert, team_only_on_intermediate] {
+            let err = check_signature_report(&report).unwrap_err();
+            assert!(
+                err.starts_with("pkg leaf certificate is not our Developer ID Installer"),
+                "{err}"
+            );
+        }
     }
 }

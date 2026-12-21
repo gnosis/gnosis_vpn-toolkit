@@ -2,7 +2,6 @@ pub mod cli;
 pub mod commands;
 pub mod daemon;
 pub mod error;
-pub mod logging;
 pub mod otlp;
 pub mod prometheus;
 pub mod scrape;

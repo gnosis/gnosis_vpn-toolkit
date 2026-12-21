@@ -1,18 +1,11 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
+use gnosis_vpn_toolkit_common::output::OutputFormat;
 use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
 pub const ENV_STATE_DIR: &str = "GNOSISVPN_TELEMETRY_STATE_DIR";
 pub const ENV_CTL: &str = "GNOSISVPN_CTL_BINARY";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum OutputFormat {
-    /// One JSON value per line.
-    Json,
-    /// Human-readable lines (the default).
-    Plain,
-}
 
 /// Forward the Gnosis VPN client's metrics to an OTLP collector, from a background process.
 #[derive(Debug, Parser)]

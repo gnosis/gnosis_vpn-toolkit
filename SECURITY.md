@@ -2,8 +2,8 @@
 
 ## Binary Verification
 
-All `gnosis_vpn-update` release binaries ship with a SHA256 checksum.
-Additionally:
+All toolkit release binaries — `gnosis_vpn-update` and `gnosis_vpn-migrate`,
+each as `<name>-<arch>` — ship with a SHA256 checksum. Additionally:
 
 - **Linux binaries** (`x86_64-linux`, `aarch64-linux`) are signed with GPG
 - **macOS binaries** (`aarch64-darwin`) use Apple's code signing mechanism and
@@ -122,6 +122,10 @@ gnosis_vpn-update-aarch64-darwin: explicit requirement satisfied
 
 `codesign --display --verbose=4 <binary>` prints the full chain; its `Authority=`
 line must name the signing identity above.
+
+`gnosis_vpn-update` refuses to install an update pkg unless `pkgutil --check-signature`
+reports it signed for distribution, notarized, and its leaf certificate is a
+`Developer ID Installer` one with Team ID `ZKG876RKJ8`.
 
 ### Clearing the Quarantine Attribute
 

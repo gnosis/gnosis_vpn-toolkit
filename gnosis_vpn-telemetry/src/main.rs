@@ -2,14 +2,16 @@ use std::process;
 
 use serde::Serialize;
 
-use gnosis_vpn_telemetry::cli::{self, Command, OutputFormat};
+use gnosis_vpn_telemetry::cli::{self, Command};
+use gnosis_vpn_telemetry::commands;
 use gnosis_vpn_telemetry::error::Error;
 use gnosis_vpn_telemetry::state::StateDir;
-use gnosis_vpn_telemetry::{commands, logging};
+use gnosis_vpn_toolkit_common::logging;
+use gnosis_vpn_toolkit_common::output::OutputFormat;
 
 #[tokio::main]
 async fn main() {
-    logging::setup();
+    logging::setup(None);
     let cli = cli::parse();
     let format = cli.output.unwrap_or(OutputFormat::Plain);
     let code = match run(cli, format).await {

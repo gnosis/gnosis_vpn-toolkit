@@ -14,6 +14,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use reqwest::header::{ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::DownloadError;
@@ -44,12 +45,14 @@ struct Outage {
 /// Fetch `url` into `file`, resuming across connection drops. Returns the
 /// total bytes written. The caller owns preflight (scheme check, file
 /// creation) and postflight (flush, size and SHA-256 verification).
+/// `progress` holds the bytes on disk, back at 0 on a restart.
 pub(super) async fn fetch_with_resume(
     client: &reqwest::Client,
     url: &url::Url,
     file: &mut tokio::fs::File,
     expected: u64, // manifest size_bytes; 0 = unknown
     policy: &RetryPolicy,
+    progress: &watch::Sender<u64>,
 ) -> Result<u64, DownloadError> {
     let mut bytes_done: u64 = 0;
     let mut validator: Option<HeaderValue> = None;
@@ -118,6 +121,7 @@ pub(super) async fn fetch_with_resume(
                 file.seek(SeekFrom::Start(0)).await?;
                 bytes_done = 0;
                 validator = None;
+                progress.send_replace(0);
             }
             // A status response proves connectivity is back; retrying an
             // erroring origin every second would not fix it — fail fast.
@@ -137,6 +141,7 @@ pub(super) async fn fetch_with_resume(
                 Ok(Some(chunk)) => {
                     file.write_all(&chunk).await?;
                     bytes_done += chunk.len() as u64;
+                    progress.send_replace(bytes_done);
                     if let Some(o) = outage.take() {
                         tracing::info!(
                             bytes_done,
@@ -224,92 +229,11 @@ fn give_up(outage: &Outage, bytes_done: u64, expected: u64) -> DownloadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{AfterScript, http_response, spawn_server, test_client};
     use std::net::SocketAddr;
-    use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-
-    /// What the scripted server does with connections beyond its script.
-    enum AfterScript {
-        /// Accept and close without responding — the "server stays down" case.
-        CloseConnections,
-        /// Keep replaying the last scripted response.
-        RepeatLastResponse,
-    }
-
-    /// Minimal scripted HTTP/1.1 server: one raw response per connection, then
-    /// close. Each received request head is forwarded (lowercased) so tests can
-    /// assert on `Range`/`If-Range` headers.
-    async fn spawn_server(script: Vec<Vec<u8>>, after: AfterScript) -> (SocketAddr, UnboundedReceiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = unbounded_channel();
-        tokio::spawn(async move {
-            let mut script = script.into_iter();
-            let mut last: Option<Vec<u8>> = None;
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let response = match script.next() {
-                    Some(r) => {
-                        last = Some(r.clone());
-                        Some(r)
-                    }
-                    None => match after {
-                        AfterScript::CloseConnections => None,
-                        AfterScript::RepeatLastResponse => last.clone(),
-                    },
-                };
-                let Some(response) = response else {
-                    continue; // drop the socket unanswered
-                };
-                let mut head = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            head.extend_from_slice(&buf[..n]);
-                            if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = tx.send(String::from_utf8_lossy(&head).to_lowercase());
-                let _ = sock.write_all(&response).await;
-                let _ = sock.shutdown().await;
-            }
-        });
-        (addr, rx)
-    }
-
-    /// Build a raw response; advertising more bytes than `body` carries makes
-    /// the client see a mid-body connection drop.
-    fn http_response(status: &str, headers: &[(&str, String)], advertised_len: usize, body: &[u8]) -> Vec<u8> {
-        let mut head = format!("HTTP/1.1 {status}\r\n");
-        for (name, value) in headers {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
-        head.push_str(&format!(
-            "content-length: {advertised_len}\r\nconnection: close\r\n\r\n"
-        ));
-        let mut raw = head.into_bytes();
-        raw.extend_from_slice(body);
-        raw
-    }
 
     fn payload() -> Vec<u8> {
         (0..1000u32).map(|i| (i % 251) as u8).collect()
-    }
-
-    fn test_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .read_timeout(Duration::from_secs(2))
-            .build()
-            .unwrap()
     }
 
     fn fast_policy(budget_ms: u64) -> RetryPolicy {
@@ -334,9 +258,47 @@ mod tests {
         policy: &RetryPolicy,
     ) -> Result<u64, DownloadError> {
         let mut file = tokio::fs::File::create(path).await.unwrap();
-        let result = fetch_with_resume(&test_client(), &artifact_url(addr), &mut file, expected, policy).await;
+        let result = fetch_with_resume(
+            &test_client(),
+            &artifact_url(addr),
+            &mut file,
+            expected,
+            policy,
+            &watch::channel(0).0,
+        )
+        .await;
         file.flush().await.unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn progress_ends_at_the_total_after_a_resume() {
+        let payload = payload();
+        let conn1 = http_response("200 OK", &[], payload.len(), &payload[..500]);
+        let conn2 = http_response(
+            "206 Partial Content",
+            &[("content-range", format!("bytes 500-999/{}", payload.len()))],
+            500,
+            &payload[500..],
+        );
+        let (addr, _rx) = spawn_server(vec![conn1, conn2], AfterScript::CloseConnections).await;
+        let path = test_file_path("progress-resume");
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let (progress, bytes) = watch::channel(0);
+
+        fetch_with_resume(
+            &test_client(),
+            &artifact_url(addr),
+            &mut file,
+            1000,
+            &fast_policy(2000),
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*bytes.borrow(), 1000);
+        let _ = tokio::fs::remove_file(&path).await;
     }
 
     #[tokio::test]

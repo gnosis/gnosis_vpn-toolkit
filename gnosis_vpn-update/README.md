@@ -2,12 +2,18 @@
 
 Self-updater for the Gnosis VPN client. Spawned as root by `gnosis_vpn-app`
 (`sudo -n /usr/local/bin/gnosis_vpn-update update ...`); emits NDJSON statuses
-(`Checking | Downloading | Installing | Completed | Failed`) on stdout. See the
-module docs in `src/` for the engine details.
+(`Checking | Downloading | Installing | Completed | Failed`) on stdout. While
+downloading it adds one `{"DownloadProgress":{"percent":34}}`
+line per whole percent; a download restarted from byte 0 drops back. An
+`update` run also appends its log to `/Library/Logs/GnosisVPN/updates.log`,
+which the app's log export includes. See the module docs in `src/` for the
+engine details.
 
 `check-update` instead prints a single object — the checked `channel`, the
-gated `outcome`, and the full update `manifest` with **both** channel entries —
-so the app can render the complete release picture from one invocation.
+gated `outcome`, the `end_of_life` covering the installed version (omitted when
+none does), and the update `manifest` with every channel entry (stable,
+snapshot, experimental) minus their raw `end_of_life` lists — so the app can
+render the complete release picture from one invocation.
 
 The install engine is **macOS-only**: `check-update` and `version` work the same
 on Linux, but `update` there refuses immediately and prints the apt commands
@@ -30,7 +36,7 @@ at install time, and launched into the console user's GUI session.
 The loader must never depend on the updater surviving the install: on an
 app-triggered update the pkg preinstall kills the app that spawned the
 updater, which can take the updater down with it before it signals the
-loader. The loader polls `/Library/Logs/GnosisVPN/installer/update_status`
+loader. The loader polls `/Library/Application Support/GnosisVPN/installer/update_status`
 (written as `updating <updater pid>`) every 0.2 s and quits on the first of:
 
 1. the status file contains `done` (written by `dismiss`);
