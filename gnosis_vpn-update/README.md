@@ -9,6 +9,11 @@ line per whole percent; a download restarted from byte 0 drops back. An
 which the app's log export includes. See the module docs in `src/` for the
 engine details.
 
+`download` (no root) and `install --file <path>` (root) are the two halves of
+`update`: the first ends in `{"Downloaded":{"version":…,"path":…}}`, the second
+copies that file into the root-only cache and installs it offline, after
+checking its pkg signature and the version recorded inside it.
+
 `check-update` instead prints a single object — the checked `channel`, the
 gated `outcome`, the `end_of_life` covering the installed version (omitted when
 none does), and the update `manifest` with every channel entry (stable,
@@ -16,8 +21,8 @@ snapshot, experimental) minus their raw `end_of_life` lists — so the app can
 render the complete release picture from one invocation.
 
 The install engine is **macOS-only**: `check-update` and `version` work the same
-on Linux, but `update` there refuses immediately and prints the apt commands
-instead (`update::MANUAL_UPDATE_HINT`, kept in step with the app's
+on Linux, but `update`, `download` and `install` there refuse immediately and
+print the apt commands instead (`update::MANUAL_UPDATE_HINT`, kept in step with the app's
 `HowToUpdateModal.tsx`).
 
 ## assets/

@@ -8,7 +8,7 @@ use gnosis_vpn_update::cli::{self, Command, OutputFormat};
 use gnosis_vpn_update::manifest::Channel;
 #[cfg(target_os = "macos")]
 use gnosis_vpn_update::update::EngineInput;
-use gnosis_vpn_update::update::{self, CheckOutcome, CheckResult, UpdateStage, UpdateStatus};
+use gnosis_vpn_update::update::{self, CheckOutcome, CheckResult, EngineMode, UpdateStage, UpdateStatus};
 
 #[tokio::main]
 async fn main() {
@@ -24,16 +24,21 @@ async fn main() {
             exitcode::OK
         }
         Command::CheckUpdate(args) => run_check(format, args).await,
-        Command::Update(args) => run_update(format, args).await,
+        Command::Update(args) => run_engine(format, args.channel, args.allow_downgrade, EngineMode::Update).await,
+        Command::Download(args) => run_engine(format, args.channel, args.allow_downgrade, EngineMode::Download).await,
+        Command::Install(args) => {
+            let mode = EngineMode::Install { file: args.file };
+            run_engine(format, args.channel, args.allow_downgrade, mode).await
+        }
     };
 
     process::exit(code);
 }
 
-/// Only `update` runs as root and can write there; the app's log export reads this file.
+/// Only `update` and `install` run as root and can write there; the app's log export reads this file.
 #[cfg(target_os = "macos")]
 fn log_file(command: &Command) -> Option<std::path::PathBuf> {
-    matches!(command, Command::Update(_)).then(update::paths::audit_log_path)
+    matches!(command, Command::Update(_) | Command::Install(_)).then(update::paths::audit_log_path)
 }
 
 #[cfg(target_os = "linux")]
@@ -126,7 +131,12 @@ async fn run_check(format: OutputFormat, args: cli::CheckArgs) -> ExitCode {
 
 /// Linux has no install engine: refuse before touching the version file or the network, and point at apt.
 #[cfg(target_os = "linux")]
-async fn run_update(format: OutputFormat, _args: cli::UpdateArgs) -> ExitCode {
+async fn run_engine(
+    format: OutputFormat,
+    _channel: Option<cli::ChannelArg>,
+    _allow_downgrade: bool,
+    _mode: EngineMode,
+) -> ExitCode {
     let status = UpdateStatus::Failed {
         stage: UpdateStage::Install,
         error: update::MANUAL_UPDATE_HINT.to_string(),
@@ -136,36 +146,54 @@ async fn run_update(format: OutputFormat, _args: cli::UpdateArgs) -> ExitCode {
 }
 
 #[cfg(target_os = "macos")]
-async fn run_update(format: OutputFormat, args: cli::UpdateArgs) -> ExitCode {
+async fn run_engine(
+    format: OutputFormat,
+    channel: Option<cli::ChannelArg>,
+    allow_downgrade: bool,
+    mode: EngineMode,
+) -> ExitCode {
+    let fail = |error: String| {
+        let status = UpdateStatus::Failed {
+            stage: UpdateStage::Check,
+            error,
+        };
+        emit_status(format, &status);
+        exit_for_update(&status)
+    };
+
     let (current_app_version, client) = match installed_version().and_then(|v| build_client().map(|c| (v, c))) {
         Ok(pair) => pair,
-        Err(e) => {
-            let status = UpdateStatus::Failed {
-                stage: UpdateStage::Check,
-                error: e,
-            };
-            emit_status(format, &status);
-            return exit_for_update(&status);
-        }
+        Err(e) => return fail(e),
     };
 
     // No --channel: stay on the channel the installed version came from.
-    let channel = match args.channel {
+    let channel = match channel {
         Some(c) => c.into(),
         None => update::channel_of_version(&current_app_version),
+    };
+
+    // A download run is unprivileged: it stays out of the root-owned cache, state and log.
+    let unprivileged = matches!(mode, EngineMode::Download);
+    let download_dir = if unprivileged {
+        match update::paths::user_download_dir() {
+            Some(dir) => dir,
+            None => return fail("HOME is not set, so there is no cache to download into".to_string()),
+        }
+    } else {
+        update::paths::download_dir()
     };
 
     let input = EngineInput {
         client,
         channel,
-        allow_downgrade: args.allow_downgrade,
+        allow_downgrade,
         current_app_version,
-        download_dir: update::paths::download_dir(),
-        attempt_state_path: Some(update::paths::attempt_state_path()),
-        audit_log_path: Some(update::paths::audit_log_path()),
+        download_dir,
+        attempt_state_path: (!unprivileged).then(update::paths::attempt_state_path),
+        audit_log_path: (!unprivileged).then(update::paths::audit_log_path),
     };
 
-    let mut rx = update::install_engine(input);
+    let mut rx = update::spawn_engine(input, mode);
     let mut last: Option<UpdateStatus> = None;
     while let Some(status) = rx.recv().await {
         emit_status(format, &status);
