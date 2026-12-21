@@ -4,6 +4,10 @@
 build:
     nix build .#binary-gnosis_vpn-update
 
+# Build the gnosis_vpn-telemetry release binary (native) via nix
+build-telemetry:
+    nix build .#binary-gnosis_vpn-telemetry
+
 # Build the gnosis_vpn-migrate release binary (native) via nix
 build-migrate:
     nix build .#binary-gnosis_vpn-migrate

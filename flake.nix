@@ -135,6 +135,8 @@
               binary-gnosis_vpn-migrate-dev
               binary-gnosis_vpn-update
               binary-gnosis_vpn-update-dev
+              binary-gnosis_vpn-telemetry
+              binary-gnosis_vpn-telemetry-dev
               ;
             default = toolkitPackages.binary-gnosis_vpn-update;
           }

@@ -15,6 +15,10 @@ crate, and what they share (stdout protocol, logging, package version) lives in
 - **`gnosis_vpn-migrate`** — moves the legacy system-wide identity into the
   installing user's per-network layout, spawned by the installer
   ([below](#gnosis_vpn-migrate)).
+- **`gnosis_vpn-telemetry`** — forwards the client's metrics to an OTLP
+  collector, for monitoring (run it under systemd or launchd; the app and the
+  installer do not start it). It reads them through `gnosis_vpn-ctl` and reports to the
+  collector rather than to stdout, see [its README](gnosis_vpn-telemetry/README.md).
 
 Future tools are added as sibling member crates. One release ships every tool
 (`binary-toolkit-<arch>` builds them all), so the installer can only bump to a

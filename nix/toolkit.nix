@@ -276,6 +276,23 @@ in
     )
   );
 
+  binary-gnosis_vpn-telemetry = builders.local.callPackage nixLib.mkRustPackage (mkToolkitBuildArgs {
+    src = sources.main;
+    depsSrc = sources.deps;
+    extraCargoArgs = "--bin gnosis_vpn-telemetry";
+  });
+
+  binary-gnosis_vpn-telemetry-dev = builders.local.callPackage nixLib.mkRustPackage (
+    (mkToolkitBuildArgs {
+      src = sources.main;
+      depsSrc = sources.deps;
+      extraCargoArgs = "--bin gnosis_vpn-telemetry";
+    })
+    // {
+      CARGO_PROFILE = "dev";
+    }
+  );
+
   # Tests / QA
   toolkit-test = builders.local.callPackage nixLib.mkRustPackage (
     (mkToolkitBuildArgs {
