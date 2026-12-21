@@ -43,6 +43,7 @@ tokio = { version = "~1.53.3", features = [
   "sync",
   "time",
 ] }
+toml = "~1.2.3"
 tracing = { version = "~0.1.44", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "~0.3.23", features = ["env-filter"] }
 url = { version = "~2.5.8", features = ["serde"] }

@@ -212,7 +212,9 @@ sudo gnosis_vpn-migrate start-clean [--user <user>]
 # (macOS: installer choice files, updates.log) and, with --user, that user's
 # app settings and logs (Linux); idempotent, run by every postinstall. Unlike
 # the other commands it deletes: an old copy whose new location already exists,
-# and the old updates download dir (macOS)
+# and the old updates download dir (macOS). A config with
+# `[connection] lan_lockdown = true` becomes root's killswitch.json
+# (/var/lib/gnosisvpn, macOS /var/db/gnosisvpn) unless root already wrote one
 sudo gnosis_vpn-migrate layout [--user <user>] [--legacy-home <dir>]
 
 # Bundle the migration log (plus installer/updater logs where present),
