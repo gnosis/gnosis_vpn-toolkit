@@ -16,8 +16,8 @@ crate, and what they share (stdout protocol, logging, package version) lives in
   installing user's per-network layout, spawned by the installer
   ([below](#gnosis_vpn-migrate)).
 - **`gnosis_vpn-telemetry`** — forwards the client's metrics to an OTLP
-  collector from a background process, for monitoring (not spawned by the app
-  or the installer). It reads them through `gnosis_vpn-ctl` and reports to the
+  collector, for monitoring (run it under systemd or launchd; the app and the
+  installer do not start it). It reads them through `gnosis_vpn-ctl` and reports to the
   collector rather than to stdout, see [its README](gnosis_vpn-telemetry/README.md).
 
 Future tools are added as sibling member crates. One release ships every tool

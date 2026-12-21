@@ -16,7 +16,7 @@ all forwarded; cumulative series start at the moment the process started.
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic ${OTLP_TOKEN}"
 
 # forward until SIGTERM or Ctrl-C; logs go to stderr
-gnosis_vpn-telemetry --endpoint https://otlp.staging.hoprnet.link \
+gnosis_vpn-telemetry --endpoint https://otlp.example.com \
     --service-name gnosis_vpn --label vm=e2e-1 --interval 15s
 ```
 
@@ -61,7 +61,7 @@ Keep the credentials in a file only the service user can read, not in the unit.
 `/etc/gnosisvpn/telemetry.env`, mode `0600`, owned by the user that runs the client:
 
 ```ini
-OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.staging.hoprnet.link
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com
 OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic <base64 user:password>"
 ```
 
@@ -123,7 +123,7 @@ that runs the client:
   <key>EnvironmentVariables</key>
   <dict>
     <key>OTEL_EXPORTER_OTLP_ENDPOINT</key>
-    <string>https://otlp.staging.hoprnet.link</string>
+    <string>https://otlp.example.com</string>
     <key>OTEL_EXPORTER_OTLP_HEADERS</key>
     <string>Authorization=Basic &lt;base64 user:password&gt;</string>
     <!-- launchd's PATH is short: say where gnosis_vpn-ctl is -->
@@ -137,7 +137,8 @@ that runs the client:
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>StandardErrorPath</key>
-  <string>/tmp/gnosis_vpn-telemetry.log</string>
+  <!-- launchd does not expand ~: use your home directory -->
+  <string>/Users/&lt;user&gt;/Library/Logs/gnosis_vpn-telemetry.log</string>
 </dict>
 </plist>
 ```
@@ -146,7 +147,7 @@ that runs the client:
 $ chmod 600 ~/Library/LaunchAgents/org.gnosisvpn.telemetry.plist
 $ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.gnosisvpn.telemetry.plist
 $ launchctl print gui/$(id -u)/org.gnosisvpn.telemetry | head    # running or not
-$ tail -f /tmp/gnosis_vpn-telemetry.log                          # why a push fails
+$ tail -f ~/Library/Logs/gnosis_vpn-telemetry.log                # why a push fails
 $ launchctl bootout gui/$(id -u)/org.gnosisvpn.telemetry         # stop and unload
 ```
 

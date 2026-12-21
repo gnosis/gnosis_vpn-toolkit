@@ -12,6 +12,15 @@ use crate::prometheus;
 use crate::scrape::{self, scrape};
 use crate::settings::{Settings, redacted};
 
+/// How the pushes are going, for logging only the changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Nothing pushed yet.
+    Unknown,
+    Working,
+    Failing,
+}
+
 /// The pieces a push is made of.
 fn prepare(settings: &Settings) -> Result<(Context, Exporter), Error> {
     scrape::check_runnable(&settings.ctl_path).map_err(|source| Error::CtlUnavailable {
@@ -59,7 +68,7 @@ pub async fn run(settings: &Settings) -> Result<(), Error> {
     let mut tick = time::interval(settings.interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // logs when the outcome changes, not every interval
-    let mut working: Option<bool> = None;
+    let mut outcome = Outcome::Unknown;
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
@@ -68,20 +77,22 @@ pub async fn run(settings: &Settings) -> Result<(), Error> {
         }
         match forward(settings, &ctx, &exporter).await {
             Ok(families) => {
-                match working {
-                    Some(true) => tracing::debug!(families, "metrics forwarded"),
-                    Some(false) => tracing::info!(families, "forwarding works again"),
-                    None => tracing::info!(families, "metrics forwarded; failures are logged, successes are not"),
+                match outcome {
+                    Outcome::Working => tracing::debug!(families, "metrics forwarded"),
+                    Outcome::Failing => tracing::info!(families, "forwarding works again"),
+                    Outcome::Unknown => {
+                        tracing::info!(families, "metrics forwarded; failures are logged, successes are not");
+                    }
                 }
-                working = Some(true);
+                outcome = Outcome::Working;
             }
             Err(reason) => {
-                if working == Some(false) {
+                if outcome == Outcome::Failing {
                     tracing::debug!(%reason, "still unable to forward metrics");
                 } else {
                     tracing::warn!(%reason, "unable to forward metrics; retrying every interval");
                 }
-                working = Some(false);
+                outcome = Outcome::Failing;
             }
         }
     }

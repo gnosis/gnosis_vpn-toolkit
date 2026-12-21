@@ -101,23 +101,17 @@ pub fn parse(text: &str) -> Vec<Family> {
 }
 
 fn help_for(helps: &HashMap<&str, &str>, name: &str) -> String {
-    let found = helps
-        .get(name)
-        .or_else(|| name.strip_suffix("_total").and_then(|base| helps.get(base)));
-    found.map(|h| unescape_help(h)).unwrap_or_default()
+    helps.get(name).map(|h| unescape_help(h)).unwrap_or_default()
 }
 
 fn role(raw: &Raw, types: &HashMap<&str, &str>) -> Role {
     let name = raw.name.as_str();
-    if name.ends_with("_created") && !types.contains_key(name) {
-        return Role::Skip;
-    }
     if let Some(ty) = types.get(name) {
         return match *ty {
             "counter" => Role::Scalar(Kind::Counter),
             "summary" if raw.labels.contains_key("quantile") => Role::Quantile(name.to_owned()),
             // a histogram's own name carries no sample
-            "histogram" | "gaugehistogram" | "summary" => Role::Skip,
+            "histogram" | "summary" => Role::Skip,
             _ => Role::Scalar(Kind::Gauge),
         };
     }
@@ -128,18 +122,11 @@ fn role(raw: &Raw, types: &HashMap<&str, &str>) -> Role {
     ] {
         if let Some(base) = name.strip_suffix(suffix) {
             match types.get(base).copied() {
-                Some("histogram" | "gaugehistogram") => return make(base.to_owned()),
+                Some("histogram") => return make(base.to_owned()),
                 Some("summary") if suffix != "_bucket" => return make(base.to_owned()),
                 _ => {}
             }
         }
-    }
-    // OpenMetrics declares `foo` and samples `foo_total`
-    let declared_counter = name
-        .strip_suffix("_total")
-        .is_some_and(|base| types.get(base) == Some(&"counter"));
-    if declared_counter {
-        return Role::Scalar(Kind::Counter);
     }
     Role::Scalar(Kind::Gauge)
 }
@@ -351,11 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn counters_by_type_and_openmetrics_total() {
-        let families = parse("# TYPE deposits counter\ndeposits 3\n# TYPE om counter\nom_total 4\nom_created 1.7e9\n");
+    fn counters_are_the_declared_ones() {
+        let families = parse("# TYPE deposits counter\ndeposits 3\n# TYPE hits_total counter\nhits_total 4\n");
         assert_eq!(find(&families, "deposits").kind, Kind::Counter);
-        assert_eq!(find(&families, "om_total").kind, Kind::Counter);
-        assert!(families.iter().all(|f| f.name != "om_created"));
+        assert_eq!(find(&families, "hits_total").kind, Kind::Counter);
     }
 
     #[test]
