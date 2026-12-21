@@ -52,6 +52,11 @@ loader. The loader polls `/Library/Application Support/GnosisVPN/installer/updat
    ~2 s, two strikes) — orphaned by a failed install;
 5. a ~120 s self-timeout, so it can never linger.
 
+For `install --no-launch` the status line is `updating <updater pid> no-launch`.
+The loader reads it once at start and replaces "The app will reopen when the
+update finishes." with "Gnosis VPN will stay closed when the update finishes."
+The app never comes back in that run, so the window closes on `done`.
+
 Because `osacompile` and `zip` are macOS system tools (`/usr/bin`), the
 crate builds only on macOS hosts — which the toolkit requires anyway. Inside
 `nix build` this works because Nix on darwin runs with `sandbox = false`.

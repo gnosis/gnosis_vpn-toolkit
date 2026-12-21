@@ -5,7 +5,8 @@
 -- relaunches it at the very end, so without this window the user stares at a
 -- dead desktop for the whole install. The updater writes "updating <pid>" to
 -- the status file before launching this applet and "done" once the install
--- finished (success or failure).
+-- finished (success or failure). For `install --no-launch` it writes
+-- "updating <pid> no-launch": the app stays closed, and the window says so.
 --
 -- The applet must never depend on the updater surviving: when the update is
 -- triggered from the app, the preinstall's pkill of the app can take the
@@ -71,7 +72,13 @@ on run
 	(bar's setDoubleValue:0)
 	(win's contentView()'s addSubview:bar)
 
-	set subLabel to ca's NSTextField's labelWithString:"The app will reopen when the update finishes."
+	-- "updating <pid> no-launch": the pkg leaves the app closed, so nothing here may promise a reopen.
+	set subText to "The app will reopen when the update finishes."
+	try
+		set launchStatus to do shell script "/bin/cat " & quoted form of statusFile
+		if launchStatus contains "no-launch" then set subText to "Gnosis VPN will stay closed when the update finishes."
+	end try
+	set subLabel to ca's NSTextField's labelWithString:subText
 	(subLabel's setFont:(ca's NSFont's systemFontOfSize:11))
 	(subLabel's setTextColor:(ca's NSColor's secondaryLabelColor()))
 	(subLabel's setFrame:(ca's NSMakeRect(20, 14, 390, 16)))

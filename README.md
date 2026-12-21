@@ -105,6 +105,9 @@ sudo gnosis_vpn-update update --channel stable
 gnosis_vpn-update download
 sudo gnosis_vpn-update install --file ~/Library/Caches/GnosisVPN/updates/<package>.pkg
 
+# Install and leave the app closed afterwards
+sudo gnosis_vpn-update install --file <path> --no-launch
+
 # Print this binary's version and the installed client's
 gnosis_vpn-update version
 ```
@@ -176,6 +179,13 @@ password before the download starts. `download` and `install` split that:
   is passed. As with `update`, a `--channel` other than the installed one skips
   that version check. The manifest-only checks (SHA-256, `min_app_version`) are
   `download`'s job and are not repeated.
+- `install --no-launch` leaves the app closed afterwards, for an update the app
+  starts while the user is quitting. The pkg's postinstall normally reopens the
+  app; it skips that once when it finds
+  `/Library/Application Support/GnosisVPN/installer/no_launch`, which `install`
+  writes before `installer(8)` and removes after it. A pkg that predates the
+  marker reopens the app as before. The loader window then reads "Gnosis VPN
+  will stay closed when the update finishes."
 
 An interrupted `download` starts from the beginning on its next run; a download
 resumes only within one run.

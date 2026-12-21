@@ -69,12 +69,12 @@ impl Loader {
 /// Show the loader window. Never fails: every problem is downgraded to a
 /// `tracing::warn` and an inactive `Loader`, because the loader is cosmetic
 /// and must not interfere with the install.
-pub async fn show() -> Loader {
+pub async fn show(no_launch: bool) -> Loader {
     let mut loader = Loader::inactive();
 
     // The loader is launched via `su -l <console user>`; without root that
-    // cannot work (and the status dir under /Library/Logs may not be
-    // writable either).
+    // cannot work (and the status dir under /Library/Application Support may
+    // not be writable either).
     if !rustix::process::geteuid().is_root() {
         tracing::debug!("not running as root; skipping loader window");
         return loader;
@@ -88,7 +88,7 @@ pub async fn show() -> Loader {
     // "done" (see the module doc).
     if let Err(e) = write_status(
         &super::paths::update_status_path(),
-        &format!("updating {}", std::process::id()),
+        &status_line(std::process::id(), no_launch),
     ) {
         tracing::warn!(error = %e, "cannot write loader status file; skipping loader window");
         return loader;
@@ -158,10 +158,19 @@ async fn wait_for_loader_exit(pattern: &str, grace: Duration, poll: Duration) {
     }
 }
 
+/// The applet reads the pid as word 2 and picks its second line of text by the `no-launch` word.
+fn status_line(pid: u32, no_launch: bool) -> String {
+    if no_launch {
+        format!("updating {pid} no-launch")
+    } else {
+        format!("updating {pid}")
+    }
+}
+
 /// Write `contents` to the loader status file, creating the parent directory
 /// as needed and making the file world-readable — the loader app runs as the
 /// console user, not root.
-fn write_status(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(super) fn write_status(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -306,6 +315,13 @@ mod tests {
         // Overwriting with the done sentinel replaces the contents.
         write_status(&status, "done").unwrap();
         assert_eq!(std::fs::read_to_string(&status).unwrap(), "done");
+    }
+
+    #[test]
+    fn status_line_keeps_the_pid_second_and_never_reads_as_done() {
+        assert_eq!(status_line(42, false), "updating 42");
+        assert_eq!(status_line(42, true), "updating 42 no-launch");
+        assert!(!status_line(42, true).contains("done"));
     }
 
     #[tokio::test]
