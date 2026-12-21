@@ -27,7 +27,10 @@ async fn main() {
         Command::Update(args) => run_engine(format, args.channel, args.allow_downgrade, EngineMode::Update).await,
         Command::Download(args) => run_engine(format, args.channel, args.allow_downgrade, EngineMode::Download).await,
         Command::Install(args) => {
-            let mode = EngineMode::Install { file: args.file };
+            let mode = EngineMode::Install {
+                file: args.file,
+                no_launch: args.no_launch,
+            };
             run_engine(format, args.channel, args.allow_downgrade, mode).await
         }
     };

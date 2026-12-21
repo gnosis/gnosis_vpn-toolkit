@@ -378,7 +378,11 @@ pub enum EngineMode {
     /// Download and verify only, ending in `Downloaded`. Needs no privileges.
     Download,
     /// Install a file an earlier `Download` run produced, without touching the network. Root.
-    Install { file: PathBuf },
+    Install {
+        file: PathBuf,
+        /// Tell the pkg not to reopen the app.
+        no_launch: bool,
+    },
 }
 
 /// Spawn the install engine task and return an `mpsc::Receiver` that yields
@@ -415,7 +419,7 @@ async fn run_engine(input: EngineInput, mode: EngineMode, tx: mpsc::Sender<Updat
     let outcome = match &mode {
         EngineMode::Update => drive_update(&input, &tx).await,
         EngineMode::Download => drive_download(&input, &tx).await,
-        EngineMode::Install { file } => drive_install(&input, file, &tx).await,
+        EngineMode::Install { file, no_launch } => drive_install(&input, file, *no_launch, &tx).await,
     };
     let (last, updater_version) = match outcome {
         Ok(EngineOutcome::Installed {
@@ -489,7 +493,7 @@ async fn resolve_release(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -
 async fn drive_update(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
     let release = resolve_release(input, tx).await?;
     let artifact_path = fetch_verified(input, &release, tx).await?;
-    install_verified(&artifact_path, release.version, tx).await
+    install_verified(&artifact_path, release.version, false, tx).await
 }
 
 async fn drive_download(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
@@ -529,6 +533,7 @@ async fn drive_download(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) ->
 async fn drive_install(
     input: &EngineInput,
     file: &Path,
+    no_launch: bool,
     tx: &mpsc::Sender<UpdateStatus>,
 ) -> Result<EngineOutcome, StageError> {
     let _ = tx.send(UpdateStatus::Checking).await;
@@ -543,7 +548,7 @@ async fn drive_install(
             return Err(e);
         }
     };
-    install_verified(&artifact_path, version, tx).await
+    install_verified(&artifact_path, version, no_launch, tx).await
 }
 
 /// The manifest checks done offline: the signature proves the pkg is ours, the version signed into it feeds the gate.
@@ -596,6 +601,7 @@ async fn verify_artifact(path: &Path, release: &ChannelRelease) -> Result<(), St
 async fn install_verified(
     artifact_path: &Path,
     version: String,
+    no_launch: bool,
     tx: &mpsc::Sender<UpdateStatus>,
 ) -> Result<EngineOutcome, StageError> {
     // From here on the install must run to completion: on an app-triggered
@@ -612,7 +618,7 @@ async fn install_verified(
     // dismissed on every path out of the install — success and failure alike —
     // so no `?`/early return is allowed between here and `dismiss` below.
     #[cfg(target_os = "macos")]
-    let loader = loader::show().await;
+    let loader = loader::show(no_launch).await;
 
     let _ = tx.send(UpdateStatus::Installing).await;
 
@@ -621,7 +627,7 @@ async fn install_verified(
     #[cfg(target_os = "macos")]
     let aside = self_update::rename_aside();
 
-    let install_result = install_platform::install(artifact_path).await;
+    let install_result = install_platform::install(artifact_path, no_launch).await;
 
     // Dismiss as soon as installer(8) returns: on CLI installs the postinstall
     // relaunches the app *mid-postinstall* — before installer(8) even exits —
@@ -1018,6 +1024,29 @@ pub(crate) mod install_platform {
     use std::path::Path;
     use tokio::process::Command;
 
+    /// Install the `.pkg`; `no_launch` asks its postinstall to leave the app closed.
+    pub async fn install(path: &Path, no_launch: bool) -> Result<(), String> {
+        let marker = super::paths::no_launch_marker_path();
+        if let Err(e) = set_no_launch_marker(&marker, no_launch) {
+            tracing::warn!(error = %e, no_launch, "cannot set the no-launch marker");
+        }
+        let result = run_installer(path).await;
+        // The postinstall deletes it; a failed preinstall leaves it behind.
+        let _ = std::fs::remove_file(&marker);
+        result
+    }
+
+    /// Writes the marker, or clears one an interrupted run left so a plain install reopens the app.
+    pub(super) fn set_no_launch_marker(marker: &Path, no_launch: bool) -> std::io::Result<()> {
+        if no_launch {
+            return super::loader::write_status(marker, "");
+        }
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Spawn `installer(8)` for the downloaded `.pkg` and wait for it to exit.
     ///
     /// The process should be ready to exit immediately after this returns: the
@@ -1032,7 +1061,7 @@ pub(crate) mod install_platform {
     /// `audit_log`, the terminal NDJSON emit) must not re-read or re-exec
     /// this process's own binary; the only deliberate exec afterwards is
     /// `self_update::finish` probing the NEW on-disk binary's `version`.
-    pub async fn install(path: &Path) -> Result<(), String> {
+    async fn run_installer(path: &Path) -> Result<(), String> {
         use std::process::Stdio;
         use std::time::Duration;
 
@@ -1153,7 +1182,7 @@ pub(crate) mod install_platform {
 pub(crate) mod install_platform {
     use std::path::Path;
 
-    pub async fn install(_path: &Path) -> Result<(), String> {
+    pub async fn install(_path: &Path, _no_launch: bool) -> Result<(), String> {
         Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 
@@ -2167,6 +2196,24 @@ mod tests {
 
         // A directory that was never created is not an error.
         purge_except(&root, None).await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_launch_marker_is_written_on_request_and_cleared_otherwise() {
+        let base = std::env::temp_dir().join(format!("gnosis_vpn-update-no-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let marker = base.join("installer").join("no_launch");
+
+        install_platform::set_no_launch_marker(&marker, true).unwrap();
+        assert!(marker.is_file());
+
+        install_platform::set_no_launch_marker(&marker, false).unwrap();
+        assert!(!marker.exists());
+        // nothing to clear is not an error
+        install_platform::set_no_launch_marker(&marker, false).unwrap();
+
         std::fs::remove_dir_all(base).unwrap();
     }
 }

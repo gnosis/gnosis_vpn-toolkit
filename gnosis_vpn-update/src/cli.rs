@@ -110,6 +110,11 @@ pub struct InstallArgs {
     /// Permit installing an older release than the current one
     #[arg(long)]
     pub allow_downgrade: bool,
+
+    /// Leave the app closed once the install finishes, for an update started
+    /// while the user was quitting
+    #[arg(long)]
+    pub no_launch: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -153,7 +158,20 @@ mod tests {
         };
         assert_eq!(args.file, PathBuf::from("/tmp/gnosisvpn.pkg"));
         assert!(args.channel.is_none());
+        assert!(!args.no_launch);
 
         assert!(parse_from(&["install"]).is_err());
+    }
+
+    #[test]
+    fn only_install_takes_no_launch() {
+        let Command::Install(args) = parse_from(&["install", "--file", "/tmp/gnosisvpn.pkg", "--no-launch"]).unwrap()
+        else {
+            panic!("not an install command");
+        };
+        assert!(args.no_launch);
+
+        assert!(parse_from(&["update", "--no-launch"]).is_err());
+        assert!(parse_from(&["download", "--no-launch"]).is_err());
     }
 }

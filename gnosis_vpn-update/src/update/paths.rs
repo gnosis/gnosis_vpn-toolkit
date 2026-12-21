@@ -41,3 +41,9 @@ pub use gnosis_vpn_toolkit_common::package_version::installed_version_path;
 pub fn update_status_path() -> PathBuf {
     Path::new(STATE_DIR).join("installer").join("update_status")
 }
+
+/// The pkg postinstall skips reopening the app once when this exists, and deletes it.
+#[cfg(target_os = "macos")]
+pub fn no_launch_marker_path() -> PathBuf {
+    Path::new(STATE_DIR).join("installer").join("no_launch")
+}
