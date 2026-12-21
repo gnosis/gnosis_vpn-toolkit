@@ -1,0 +1,35 @@
+# gnosis_vpn-telemetry — forwards the client's metrics to an OTLP collector.
+#
+# Deliberately a separate binary: monitoring is not something end users run, so the OTLP
+# dependencies stay out of the client. It polls `gnosis_vpn-ctl telemetry` (Prometheus text) and
+# pushes what it parses as OTLP/HTTP protobuf.
+#
+# A lib + bin crate like gnosis_vpn-update: the logic lives in the lib, src/main.rs is a thin CLI.
+[package]
+edition = { workspace = true }
+license = { workspace = true }
+name    = "gnosis_vpn-telemetry"
+version = { workspace = true }
+
+[lib]
+doctest = false
+
+[dependencies]
+chrono              = { workspace = true }
+clap                = { workspace = true }
+exitcode            = { workspace = true }
+humantime           = { workspace = true }
+opentelemetry-proto = { workspace = true }
+prost               = { workspace = true }
+reqwest             = { workspace = true }
+rustix              = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+thiserror           = { workspace = true }
+tokio               = { workspace = true }
+tracing             = { workspace = true }
+tracing-subscriber  = { workspace = true }
+url                 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

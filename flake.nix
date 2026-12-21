@@ -138,6 +138,8 @@
             inherit (toolkitPackages)
               binary-gnosis_vpn-update
               binary-gnosis_vpn-update-dev
+              binary-gnosis_vpn-telemetry
+              binary-gnosis_vpn-telemetry-dev
               ;
             default = toolkitPackages.binary-gnosis_vpn-update;
           }
@@ -145,6 +147,8 @@
             inherit (toolkitPackages)
               binary-gnosis_vpn-update-aarch64-darwin
               binary-gnosis_vpn-update-aarch64-darwin-dev
+              binary-gnosis_vpn-telemetry-aarch64-darwin
+              binary-gnosis_vpn-telemetry-aarch64-darwin-dev
               ;
             # The pre-commit hooks still trip over `.envrc` (a shebang on a
             # non-executable file), so this stays off the Linux shells.
@@ -156,6 +160,10 @@
               binary-gnosis_vpn-update-x86_64-linux-dev
               binary-gnosis_vpn-update-aarch64-linux
               binary-gnosis_vpn-update-aarch64-linux-dev
+              binary-gnosis_vpn-telemetry-x86_64-linux
+              binary-gnosis_vpn-telemetry-x86_64-linux-dev
+              binary-gnosis_vpn-telemetry-aarch64-linux
+              binary-gnosis_vpn-telemetry-aarch64-linux-dev
               ;
           };
 

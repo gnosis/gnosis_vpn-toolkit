@@ -6,8 +6,10 @@ auxiliary tasks on behalf of `gnosis_vpn-app`, which spawns them as subprocesses
 and reads their **standard output**.
 
 This is a virtual Cargo workspace: each tool is its own `gnosis_vpn-*` member
-crate. The first is **`gnosis_vpn-update`** — the self-updater — documented
-below. Future tools are added as sibling member crates.
+crate. **`gnosis_vpn-update`** — the self-updater — is documented below, and
+**`gnosis_vpn-telemetry`** — which forwards the client's metrics to an OTLP
+collector — in [its own README](gnosis_vpn-telemetry/README.md). Further tools
+are added as sibling member crates.
 
 Unlike the client, these tools run **no socket server**: they communicate with
 `gnosis_vpn-app` purely over stdout. `gnosis_vpn-update` does open a small

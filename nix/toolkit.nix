@@ -219,6 +219,69 @@ in
     )
   );
 
+  # gnosis_vpn-telemetry: same targets as the updater
+  # Local builds
+  binary-gnosis_vpn-telemetry = builders.local.callPackage nixLib.mkRustPackage (mkToolkitBuildArgs {
+    src = sources.main;
+    depsSrc = sources.deps;
+    extraCargoArgs = "--bin gnosis_vpn-telemetry";
+  });
+
+  binary-gnosis_vpn-telemetry-dev = builders.local.callPackage nixLib.mkRustPackage (
+    (mkToolkitBuildArgs {
+      src = sources.main;
+      depsSrc = sources.deps;
+      extraCargoArgs = "--bin gnosis_vpn-telemetry";
+    })
+    // {
+      CARGO_PROFILE = "dev";
+    }
+  );
+
+  # Cross-compiled — x86_64 Linux
+  binary-gnosis_vpn-telemetry-x86_64-linux = withX86_64LinuxStaticEnv (
+    builders.x86_64-linux.callPackage nixLib.mkRustPackage (mkToolkitBuildArgs {
+      src = sources.main;
+      depsSrc = sources.deps;
+      extraCargoArgs = "--bin gnosis_vpn-telemetry";
+    })
+  );
+
+  binary-gnosis_vpn-telemetry-x86_64-linux-dev = withX86_64LinuxStaticEnv (
+    builders.x86_64-linux.callPackage nixLib.mkRustPackage (
+      (mkToolkitBuildArgs {
+        src = sources.main;
+        depsSrc = sources.deps;
+        extraCargoArgs = "--bin gnosis_vpn-telemetry";
+      })
+      // {
+        CARGO_PROFILE = "dev";
+      }
+    )
+  );
+
+  # Cross-compiled — aarch64 Linux
+  binary-gnosis_vpn-telemetry-aarch64-linux = withAarch64LinuxStaticEnv (
+    builders.aarch64-linux.callPackage nixLib.mkRustPackage (mkToolkitBuildArgs {
+      src = sources.main;
+      depsSrc = sources.deps;
+      extraCargoArgs = "--bin gnosis_vpn-telemetry";
+    })
+  );
+
+  binary-gnosis_vpn-telemetry-aarch64-linux-dev = withAarch64LinuxStaticEnv (
+    builders.aarch64-linux.callPackage nixLib.mkRustPackage (
+      (mkToolkitBuildArgs {
+        src = sources.main;
+        depsSrc = sources.deps;
+        extraCargoArgs = "--bin gnosis_vpn-telemetry";
+      })
+      // {
+        CARGO_PROFILE = "dev";
+      }
+    )
+  );
+
   # Tests / QA
   toolkit-test = builders.local.callPackage nixLib.mkRustPackage (
     (mkToolkitBuildArgs {
@@ -287,6 +350,27 @@ in
         src = sources.main;
         depsSrc = sources.deps;
         extraCargoArgs = "--bin gnosis_vpn-update";
+      })
+      // {
+        CARGO_PROFILE = "dev";
+      }
+    )
+  );
+
+  binary-gnosis_vpn-telemetry-aarch64-darwin = withDarwinStaticFlags (
+    builders.local.callPackage nixLib.mkRustPackage (mkToolkitBuildArgs {
+      src = sources.main;
+      depsSrc = sources.deps;
+      extraCargoArgs = "--bin gnosis_vpn-telemetry";
+    })
+  );
+
+  binary-gnosis_vpn-telemetry-aarch64-darwin-dev = withDarwinStaticFlags (
+    builders.local.callPackage nixLib.mkRustPackage (
+      (mkToolkitBuildArgs {
+        src = sources.main;
+        depsSrc = sources.deps;
+        extraCargoArgs = "--bin gnosis_vpn-telemetry";
       })
       // {
         CARGO_PROFILE = "dev";

@@ -30,12 +30,20 @@ chrono = { version = "~0.4.45", default-features = false, features = [
 ] }
 clap = { version = "~4.6.1", features = ["derive", "env"] }
 exitcode = "~1.1.2"
+humantime = "~2.4.0"
 libc = "~0.2.186"
+opentelemetry-proto = { version = "~0.33.1", default-features = false, features = [
+  "gen-tonic-messages",
+  "metrics",
+] }
+prost = "~0.14.4"
 reqwest = { version = "~0.13.4", features = ["json"] }
+rustix = { version = "~1.1.5", features = ["fs", "process"] }
 serde = { version = "~1.0.228", features = ["derive"] }
 serde_json = "~1.0.150"
 serde_with = { version = "~3.21.0", features = ["hex"] }
 sha2 = "~0.10.8"
+tempfile = "~3.27.0"
 thiserror = "~2.0.18"
 tokio = { version = "~1.52.3", features = [
   "fs",
@@ -44,6 +52,7 @@ tokio = { version = "~1.52.3", features = [
   "net",
   "process",
   "rt-multi-thread",
+  "signal",
   "sync",
   "time",
 ] }
