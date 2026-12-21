@@ -52,10 +52,11 @@ pub enum Command {
     /// the final status names its path, which `install --file` takes.
     Download(DownloadArgs),
 
-    /// Install a package that `download` fetched.
+    /// Install a package that `download` fetched, without using the network.
     ///
     /// Must be run with privileges sufficient to install system packages
-    /// (root). The file is copied and verified again before it is installed.
+    /// (root). The file is copied, then its signature and the version recorded
+    /// inside it are checked before it is installed.
     Install(InstallArgs),
 
     /// Check whether an update is available; prints one result on stdout.
@@ -101,7 +102,8 @@ pub struct InstallArgs {
     pub file: PathBuf,
 
     /// Release channel the package was downloaded from; defaults to the
-    /// channel of the currently installed version
+    /// channel of the currently installed version. Naming another channel
+    /// skips the newer-version check
     #[arg(short = 'c', long, value_enum)]
     pub channel: Option<ChannelArg>,
 

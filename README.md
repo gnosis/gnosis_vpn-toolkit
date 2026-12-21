@@ -38,7 +38,8 @@ caller's decision (`gnosis_vpn-app` gates on the daemon's status).
     same `UpdateStatus` events. `download` ends in
     `{"Downloaded": {"version": …, "path": …}}` instead of reaching
     `Installing`, and skips `Downloading` when a verified copy of that release
-    is already there. `install` goes from `Checking` straight to `Installing`.
+    is already there. `install` goes from `Checking` straight to `Installing`
+    and makes no network request.
   - `check-update` prints a single result object
     `{"channel": …, "outcome": …, "end_of_life": …, "manifest": …}`. `outcome`
     is the decision (`UpToDate`, `Available`, `NoReleaseForChannel`,
@@ -166,12 +167,15 @@ password before the download starts. `download` and `install` split that:
   its SHA-256 and signature, and reports the path in `Downloaded`. Running it
   again is cheap: a verified copy is reused, and packages of other releases are
   removed (all of them once nothing is left to install).
-- `install --file <path>` runs as root. The file belongs to a user who can
-  still rewrite it, so it is never installed in place: `install` fetches the
-  manifest again, copies the file into the root-only cache without following a
-  symlink, verifies that copy and installs it. `--channel` and
-  `--allow-downgrade` must match the `download` run. A file left from a release
-  that is no longer the current one is refused with `run download again`.
+- `install --file <path>` runs as root and works offline: it fetches no
+  manifest. The file belongs to a user who can still rewrite it, so it is never
+  installed in place. `install` copies it into the root-only cache without
+  following a symlink, checks the copy's pkg signature (notarized, our
+  Developer ID Installer), reads the version recorded inside the signed pkg,
+  and refuses the installed version or an older one unless `--allow-downgrade`
+  is passed. As with `update`, a `--channel` other than the installed one skips
+  that version check. The manifest-only checks (SHA-256, `min_app_version`) are
+  `download`'s job and are not repeated.
 
 An interrupted `download` starts from the beginning on its next run; a download
 resumes only within one run.

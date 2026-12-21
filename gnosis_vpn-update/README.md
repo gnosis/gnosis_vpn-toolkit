@@ -11,7 +11,8 @@ engine details.
 
 `download` (no root) and `install --file <path>` (root) are the two halves of
 `update`: the first ends in `{"Downloaded":{"version":…,"path":…}}`, the second
-copies that file into the root-only cache, verifies it again and installs it.
+copies that file into the root-only cache and installs it offline, after
+checking its pkg signature and the version recorded inside it.
 
 `check-update` instead prints a single object — the checked `channel`, the
 gated `outcome`, the `end_of_life` covering the installed version (omitted when

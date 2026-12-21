@@ -115,26 +115,36 @@ pub fn ensure_installable(
     target_channel: Channel,
     allow_downgrade: bool,
 ) -> Result<Ordering, GateError> {
-    let ordering = compare_versions(&release.version, current_app_version);
-    if channel_of_version(current_app_version) != target_channel {
-        return Ok(ordering);
-    }
-
-    if compare_versions(current_app_version, &release.min_app_version) == Ordering::Less {
+    let is_same_channel = channel_of_version(current_app_version) == target_channel;
+    if is_same_channel && compare_versions(current_app_version, &release.min_app_version) == Ordering::Less {
         return Err(GateError::AppTooOld {
             current: current_app_version.to_string(),
             required: release.min_app_version.clone(),
             candidate: release.version.clone(),
         });
     }
+    ensure_version_change(&release.version, current_app_version, target_channel, allow_downgrade)
+}
+
+/// The part of [`ensure_installable`] that needs only the candidate's version, so it also gates a pkg without a manifest.
+pub fn ensure_version_change(
+    candidate: &str,
+    current_app_version: &str,
+    target_channel: Channel,
+    allow_downgrade: bool,
+) -> Result<Ordering, GateError> {
+    let ordering = compare_versions(candidate, current_app_version);
+    if channel_of_version(current_app_version) != target_channel {
+        return Ok(ordering);
+    }
 
     match ordering {
         Ordering::Equal => Err(GateError::AlreadyInstalled {
-            candidate: release.version.clone(),
+            candidate: candidate.to_string(),
         }),
         Ordering::Less if !allow_downgrade => Err(GateError::Downgrade {
             current: current_app_version.to_string(),
-            candidate: release.version.clone(),
+            candidate: candidate.to_string(),
         }),
         _ => Ok(ordering),
     }
@@ -367,7 +377,7 @@ pub enum EngineMode {
     Update,
     /// Download and verify only, ending in `Downloaded`. Needs no privileges.
     Download,
-    /// Install a file an earlier `Download` run produced. Root.
+    /// Install a file an earlier `Download` run produced, without touching the network. Root.
     Install { file: PathBuf },
 }
 
@@ -384,7 +394,8 @@ pub enum EngineMode {
 ///
 /// [`EngineMode::Download`] stops after step 2 with `Downloaded { version, path }`,
 /// skipping `Downloading` when a verified copy is already there;
-/// [`EngineMode::Install`] skips step 2.
+/// [`EngineMode::Install`] skips step 2 and fetches no manifest: `Checking`
+/// covers the file's signature and the version recorded inside it.
 ///
 /// On any failure the engine emits `Failed { stage, error }` and stops. The
 /// `stage` may be finer-grained than the status stream (e.g. `Verify` on a
@@ -478,7 +489,7 @@ async fn resolve_release(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -
 async fn drive_update(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
     let release = resolve_release(input, tx).await?;
     let artifact_path = fetch_verified(input, &release, tx).await?;
-    install_verified(&artifact_path, &release, tx).await
+    install_verified(&artifact_path, release.version, tx).await
 }
 
 async fn drive_download(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
@@ -520,12 +531,37 @@ async fn drive_install(
     file: &Path,
     tx: &mpsc::Sender<UpdateStatus>,
 ) -> Result<EngineOutcome, StageError> {
-    let release = resolve_release(input, tx).await?;
-    let artifact_path = stage_download(file, &input.download_dir, &release)
+    let _ = tx.send(UpdateStatus::Checking).await;
+
+    let artifact_path = stage_download(file, &input.download_dir)
         .await
         .map_err(|e| (UpdateStage::Download, e.to_string()))?;
-    verify_artifact(&artifact_path, &release).await?;
-    install_verified(&artifact_path, &release, tx).await
+    let version = match inspect_package(&artifact_path, input).await {
+        Ok(version) => version,
+        Err(e) => {
+            remove_leftover(&artifact_path).await;
+            return Err(e);
+        }
+    };
+    install_verified(&artifact_path, version, tx).await
+}
+
+/// The manifest checks done offline: the signature proves the pkg is ours, the version signed into it feeds the gate.
+async fn inspect_package(path: &Path, input: &EngineInput) -> Result<String, StageError> {
+    install_platform::verify_signature(path)
+        .await
+        .map_err(|e| (UpdateStage::Verify, e))?;
+    let version = install_platform::package_version(path)
+        .await
+        .map_err(|e| (UpdateStage::Verify, e))?;
+    ensure_version_change(
+        &version,
+        &input.current_app_version,
+        input.channel,
+        input.allow_downgrade,
+    )
+    .map_err(|e| (UpdateStage::Check, e.to_string()))?;
+    Ok(version)
 }
 
 /// Download the release into `input.download_dir` and verify it; a file that fails either step is removed.
@@ -556,10 +592,10 @@ async fn verify_artifact(path: &Path, release: &ChannelRelease) -> Result<(), St
     Ok(())
 }
 
-/// Run the platform installer on an artifact [`verify_artifact`] accepted.
+/// Run the platform installer on an artifact that passed verification.
 async fn install_verified(
     artifact_path: &Path,
-    release: &ChannelRelease,
+    version: String,
     tx: &mpsc::Sender<UpdateStatus>,
 ) -> Result<EngineOutcome, StageError> {
     // From here on the install must run to completion: on an app-triggered
@@ -606,7 +642,7 @@ async fn install_verified(
     // The download is cache: nothing reads it after a successful install.
     remove_leftover(artifact_path).await;
     Ok(EngineOutcome::Installed {
-        version: release.version.clone(),
+        version,
         updater_version,
     })
 }
@@ -674,8 +710,6 @@ enum DownloadError {
     UnexpectedStatus(reqwest::StatusCode),
     #[error("cannot read downloaded update {path}: {source}; run download first")]
     UnreadableDownload { path: String, source: std::io::Error },
-    #[error("downloaded file {found} is not the current release ({expected}); run download again")]
-    StaleDownload { found: String, expected: String },
 }
 
 const FREE_SPACE_HEADROOM: u64 = 500 * 1024 * 1024; // plan: size + 500 MB headroom
@@ -826,32 +860,22 @@ async fn create_target(dir: &Path, filename: &str, size: u64) -> Result<(PathBuf
 }
 
 /// Copy the caller's download into the root-only `dir`: its owner can still rewrite the original.
-async fn stage_download(source: &Path, dir: &Path, release: &ChannelRelease) -> Result<PathBuf, DownloadError> {
-    let filename = safe_artifact_filename(&release.download_url)
-        .ok_or_else(|| DownloadError::InvalidFilename(release.download_url.to_string()))?;
-    // Cheaper and clearer than the hash mismatch a download of an older release would end in.
-    let found = source.file_name().map(|name| name.to_string_lossy().into_owned());
-    if found.as_deref() != Some(filename.as_str()) {
-        return Err(DownloadError::StaleDownload {
-            found: found.unwrap_or_else(|| source.display().to_string()),
-            expected: filename,
-        });
-    }
-
+async fn stage_download(source: &Path, dir: &Path) -> Result<PathBuf, DownloadError> {
     let unreadable = |e: std::io::Error| DownloadError::UnreadableDownload {
         path: source.display().to_string(),
         source: e,
     };
+    // `file_name` is a single normal component or nothing, so the name cannot leave `dir`.
+    let filename = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| unreadable(std::io::Error::other("not a file path")))?;
     let reader = tokio::fs::File::from_std(open_regular_nofollow(source).map_err(unreadable)?);
-    let actual = reader.metadata().await.map_err(unreadable)?.len();
-    let expected = release.size_bytes.as_u64();
-    if expected != 0 && actual != expected {
-        return Err(DownloadError::SizeMismatch { expected, actual });
-    }
+    let size = reader.metadata().await.map_err(unreadable)?.len();
 
-    let (target, mut file) = create_target(dir, &filename, actual).await?;
+    let (target, mut file) = create_target(dir, filename, size).await?;
     // Bounded, so a source still growing cannot fill the disk.
-    let copied = match tokio::io::copy(&mut reader.take(actual), &mut file).await {
+    let copied = match tokio::io::copy(&mut reader.take(size), &mut file).await {
         Ok(_) => file.flush().await,
         Err(e) => Err(e),
     };
@@ -920,6 +944,14 @@ fn check_signature_report(report: &str) -> Result<(), String> {
         return Ok(());
     };
     Err(format!("{problem} (team {SIGNING_TEAM_ID}): {}", report.trim()))
+}
+
+/// The version productbuild records in a pkg's `Distribution`, the same string the manifest publishes.
+#[cfg(any(target_os = "macos", test))]
+fn product_version(distribution: &str) -> Option<String> {
+    let tag = distribution.split("<product ").nth(1)?.split('>').next()?;
+    let version = tag.split("version=\"").nth(1)?.split('"').next()?;
+    (!version.is_empty()).then(|| version.to_string())
 }
 
 /// Best-effort free-space probe using `statvfs(3)` on Unix. Returns `None` if
@@ -1069,6 +1101,34 @@ pub(crate) mod install_platform {
         super::check_signature_report(&report)
     }
 
+    /// The pkg's own version. Only meaningful after [`verify_signature`], which covers the table xar checks `Distribution` against.
+    pub async fn package_version(path: &Path) -> Result<String, String> {
+        let scratch = path.with_extension("distribution");
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+        tokio::fs::create_dir(&scratch)
+            .await
+            .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+        let output = Command::new("/usr/bin/xar")
+            .arg("-x")
+            .arg("-f")
+            .arg(path)
+            .arg("-C")
+            .arg(&scratch)
+            .arg("Distribution")
+            .output()
+            .await;
+        let distribution = tokio::fs::read_to_string(scratch.join("Distribution")).await;
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+
+        let output = output.map_err(|e| format!("xar spawn failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("xar exited with {}: {}", output.status, stderr.trim()));
+        }
+        let distribution = distribution.map_err(|e| format!("pkg has no readable Distribution: {e}"))?;
+        super::product_version(&distribution).ok_or_else(|| "pkg Distribution names no product version".to_string())
+    }
+
     /// Read `pipe` to a lossy string in the background so the child never
     /// stalls on a full pipe. The task is detached: if a stray fd-holder
     /// keeps the pipe open past the child's exit, `install`'s drain cap
@@ -1088,7 +1148,7 @@ pub(crate) mod install_platform {
     }
 }
 
-/// Unreachable on Linux (the CLI refuses first), but the engine calls both unconditionally.
+/// Unreachable on Linux (the CLI refuses first), but the engine calls these unconditionally.
 #[cfg(target_os = "linux")]
 pub(crate) mod install_platform {
     use std::path::Path;
@@ -1099,6 +1159,10 @@ pub(crate) mod install_platform {
 
     pub async fn verify_signature(_path: &Path) -> Result<(), String> {
         Ok(())
+    }
+
+    pub async fn package_version(_path: &Path) -> Result<String, String> {
+        Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 }
 
@@ -1975,13 +2039,11 @@ mod tests {
         let (base, user, root) = staging_dirs("copy");
         let source = user.join(PKG_NAME);
         std::fs::write(&source, PKG_BYTES).unwrap();
-        let release = release_of(PKG_NAME, PKG_BYTES);
 
-        let staged = stage_download(&source, &root, &release).await.unwrap();
+        let staged = stage_download(&source, &root).await.unwrap();
 
         assert_eq!(staged, root.join(PKG_NAME));
         assert_eq!(std::fs::read(&staged).unwrap(), PKG_BYTES);
-        verify_sha256(&staged, &release).await.unwrap();
         assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(source.exists(), "the caller's file is left alone");
@@ -1991,17 +2053,16 @@ mod tests {
     #[tokio::test]
     async fn stage_download_refuses_anything_but_a_regular_file() {
         let (base, user, root) = staging_dirs("planted");
-        let release = release_of(PKG_NAME, PKG_BYTES);
         let source = user.join(PKG_NAME);
 
-        let err = stage_download(&source, &root, &release).await.unwrap_err();
+        let err = stage_download(&source, &root).await.unwrap_err();
         assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
         assert!(err.to_string().ends_with("run download first"), "{err}");
 
         let elsewhere = user.join("elsewhere");
         std::fs::write(&elsewhere, PKG_BYTES).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &source).unwrap();
-        let err = stage_download(&source, &root, &release).await.unwrap_err();
+        let err = stage_download(&source, &root).await.unwrap_err();
         assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
         std::fs::remove_file(&source).unwrap();
 
@@ -2012,38 +2073,59 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let err = stage_download(&source, &root, &release).await.unwrap_err();
+        let err = stage_download(&source, &root).await.unwrap_err();
         assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
         std::fs::remove_file(&source).unwrap();
 
         std::fs::create_dir(&source).unwrap();
-        let err = stage_download(&source, &root, &release).await.unwrap_err();
+        let err = stage_download(&source, &root).await.unwrap_err();
         assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
 
         assert!(!root.join(PKG_NAME).exists(), "nothing was staged");
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[tokio::test]
-    async fn stage_download_refuses_a_file_of_another_size_or_release() {
-        let (base, user, root) = staging_dirs("mismatch");
-        let source = user.join(PKG_NAME);
-        std::fs::write(&source, PKG_BYTES).unwrap();
+    #[test]
+    fn ensure_version_change_gates_a_package_by_its_own_version() {
+        let gate =
+            |candidate, allow_downgrade| ensure_version_change(candidate, "1.5.0", Channel::Stable, allow_downgrade);
 
-        let longer = release_of(PKG_NAME, &[PKG_BYTES, b"!"].concat());
-        let err = stage_download(&source, &root, &longer).await.unwrap_err();
-        assert!(matches!(err, DownloadError::SizeMismatch { .. }), "{err}");
-
-        let newer = release_of("gnosisvpn_1.2.4_arm64.pkg", PKG_BYTES);
-        let err = stage_download(&source, &root, &newer).await.unwrap_err();
+        assert_eq!(gate("1.5.1", false).unwrap(), Ordering::Greater);
+        assert!(matches!(gate("1.5.0", false), Err(GateError::AlreadyInstalled { .. })));
+        assert!(matches!(gate("1.4.3", false), Err(GateError::Downgrade { .. })));
+        assert_eq!(gate("1.4.3", true).unwrap(), Ordering::Less);
+        // An older build of another channel is still a downgrade unless that channel was asked for.
+        assert!(matches!(
+            gate("1.4.3-0.20261218092216", false),
+            Err(GateError::Downgrade { .. })
+        ));
         assert_eq!(
-            err.to_string(),
-            "downloaded file gnosisvpn_1.2.3_arm64.pkg is not the current release \
-             (gnosisvpn_1.2.4_arm64.pkg); run download again"
+            ensure_version_change("1.4.3-0.20261218092216", "1.5.0", Channel::Snapshot, false).unwrap(),
+            Ordering::Less
         );
+    }
 
-        assert!(!root.exists(), "nothing was staged");
-        std::fs::remove_dir_all(base).unwrap();
+    #[test]
+    fn product_version_reads_what_productbuild_recorded() {
+        let distribution = |product: &str| {
+            format!(
+                "<installer-gui-script minSpecVersion=\"2\">\n    <title>Gnosis VPN</title>\n    \
+                 <pkg-ref id=\"com.gnosisvpn.gnosisvpnclient\" version=\"9.9.9\" auth=\"root\">#GnosisVPN.pkg</pkg-ref>\n    \
+                 {product}\n</installer-gui-script>"
+            )
+        };
+
+        assert_eq!(
+            product_version(&distribution(r#"<product version="1.5.0"/>"#)).as_deref(),
+            Some("1.5.0")
+        );
+        assert_eq!(
+            product_version(&distribution(r#"<product id="x" version="1.5.1-0.20261219010918"/>"#)).as_deref(),
+            Some("1.5.1-0.20261219010918")
+        );
+        assert_eq!(product_version(&distribution("")), None);
+        assert_eq!(product_version(&distribution(r#"<product version=""/>"#)), None);
+        assert_eq!(product_version(&distribution(r#"<product id="x"/>"#)), None);
     }
 
     #[tokio::test]
