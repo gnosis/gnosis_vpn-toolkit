@@ -241,7 +241,7 @@ struct ConnectionConfig {
     lan_lockdown: bool,
 }
 
-/// Root's `PersistedKillswitch` with nothing secured and only LAN lockdown on; root rejects any other shape.
+/// Root's `PersistedKillswitch` with nothing secured and only LAN lockdown on; root rejects a missing field.
 const LAN_LOCKDOWN_STATE: &str = r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true}}"#;
 
 fn carry_lan_lockdown_step(root: &OwnedFd, config: &Path, state_dir: &Path, account: &Account) -> io::Result<Done> {
