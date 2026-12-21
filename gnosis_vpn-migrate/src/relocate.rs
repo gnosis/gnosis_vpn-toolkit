@@ -242,8 +242,7 @@ struct ConnectionConfig {
 }
 
 /// Root's `PersistedKillswitch` with nothing secured and only LAN lockdown on; root rejects any other shape.
-const LAN_LOCKDOWN_STATE: &str =
-    r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true,"allow_tailnet":false}}"#;
+const LAN_LOCKDOWN_STATE: &str = r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true}}"#;
 
 fn carry_lan_lockdown_step(root: &OwnedFd, config: &Path, state_dir: &Path, account: &Account) -> io::Result<Done> {
     if !lan_lockdown_in(root, config)? {
@@ -449,7 +448,6 @@ mod tests {
     struct KillswitchSettings {
         lockdown: bool,
         lan_lockdown: bool,
-        allow_tailnet: bool,
     }
 
     fn lan_lockdown_at(root: &Path, config: &str) -> Report {
@@ -478,7 +476,7 @@ mod tests {
         let parsed: PersistedKillswitch = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
         assert!(parsed.secured.is_none());
         let settings = parsed.settings;
-        assert!(settings.lan_lockdown && !settings.lockdown && !settings.allow_tailnet);
+        assert!(settings.lan_lockdown && !settings.lockdown);
         assert_eq!(mode(&state), 0o600);
         assert_eq!(mode(&root.path().join("var/state")), 0o700);
         assert_eq!(fs::read_dir(root.path().join("var/state")).unwrap().count(), 1);
