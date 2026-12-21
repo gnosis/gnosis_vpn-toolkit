@@ -15,7 +15,6 @@ version = { workspace = true }
 doctest = false
 
 [dependencies]
-chrono                    = { workspace = true }
 clap                      = { workspace = true }
 exitcode                  = { workspace = true }
 gnosis_vpn-toolkit-common = { path = "../gnosis_vpn-toolkit-common" }
@@ -23,9 +22,6 @@ humantime                 = { workspace = true }
 opentelemetry-proto       = { workspace = true }
 prost                     = { workspace = true }
 reqwest                   = { workspace = true }
-rustix                    = { workspace = true }
-serde                     = { workspace = true }
-serde_json                = { workspace = true }
 thiserror                 = { workspace = true }
 tokio                     = { workspace = true }
 tracing                   = { workspace = true }

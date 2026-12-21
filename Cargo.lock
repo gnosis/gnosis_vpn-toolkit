@@ -622,7 +622,6 @@ dependencies = [
 name = "gnosis_vpn-telemetry"
 version = "1.1.0"
 dependencies = [
- "chrono",
  "clap",
  "exitcode",
  "gnosis_vpn-toolkit-common",
@@ -630,9 +629,6 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "reqwest",
- "rustix",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

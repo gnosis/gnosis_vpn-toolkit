@@ -1,4 +1,4 @@
-//! What `start` was asked to do, validated once.
+//! What the command line asked for, validated once.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::cli::StartArgs;
+use crate::cli::Cli;
 use crate::error::Error;
 
 const METRICS_PATH: &str = "/v1/metrics";
@@ -25,7 +25,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn from_args(args: &StartArgs) -> Result<Self, Error> {
+    pub fn from_args(args: &Cli) -> Result<Self, Error> {
         if !matches!(args.endpoint.scheme(), "http" | "https") {
             return Err(Error::InvalidArgument {
                 what: "endpoint",

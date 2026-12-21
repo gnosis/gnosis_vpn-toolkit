@@ -1,43 +1,17 @@
-use clap::{Args, Parser, Subcommand};
-use gnosis_vpn_toolkit_common::output::OutputFormat;
+use clap::Parser;
 use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
-pub const ENV_STATE_DIR: &str = "GNOSISVPN_TELEMETRY_STATE_DIR";
 pub const ENV_CTL: &str = "GNOSISVPN_CTL_BINARY";
 
-/// Forward the Gnosis VPN client's metrics to an OTLP collector, from a background process.
+/// Forward the Gnosis VPN client's metrics to an OTLP collector.
+///
+/// Runs in the foreground until SIGTERM or SIGINT: every interval it runs `gnosis_vpn-ctl telemetry` and
+/// pushes the result. Run it under a service manager (systemd, launchd) to keep it going; logs go to stderr.
 #[derive(Debug, Parser)]
 #[command(name = "gnosis_vpn-telemetry", version, about, long_about = None)]
 pub struct Cli {
-    /// Output format of the result on stdout; stderr carries logs.
-    #[arg(short = 'o', long = "output", value_enum, global = true)]
-    pub output: Option<OutputFormat>,
-
-    /// Directory for the background process's lock, state and log files.
-    /// Defaults to `$XDG_STATE_HOME/gnosisvpn/telemetry`, else `~/.local/state/gnosisvpn/telemetry`.
-    #[arg(long, env = ENV_STATE_DIR, global = true)]
-    pub state_dir: Option<PathBuf>,
-
-    #[command(subcommand)]
-    pub command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    /// Start forwarding in the background: every interval, run `gnosis_vpn-ctl telemetry` and push the result.
-    Start(Box<StartArgs>),
-    /// Show whether the background process is started or stopped.
-    ///
-    /// Exits 0 when started and 3 when stopped.
-    Status,
-    /// Stop the background process.
-    Stop,
-}
-
-#[derive(Debug, Args)]
-pub struct StartArgs {
     /// OTLP/HTTP collector, for example `http://collector:4318`. `/v1/metrics` is appended unless the URL already ends with it.
     #[arg(short, long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
     pub endpoint: Url,
@@ -72,9 +46,12 @@ pub struct StartArgs {
     #[arg(short, long)]
     pub socket_path: Option<PathBuf>,
 
-    /// Run in the foreground instead of detaching; what the background process itself runs.
+    /// Scrape once and push once, print the outcome and exit instead of looping.
+    ///
+    /// Exits non-zero when the scrape or the push fails, with the HTTP status and the start of the
+    /// response body. Use it to test the endpoint and the credentials.
     #[arg(long)]
-    pub foreground: bool,
+    pub check: bool,
 }
 
 fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -117,10 +94,9 @@ mod tests {
     }
 
     #[test]
-    fn start_parses_every_option() {
+    fn every_option_parses() {
         let cli = Cli::try_parse_from([
             "t",
-            "start",
             "-e",
             "http://c:4318",
             "-n",
@@ -130,20 +106,25 @@ mod tests {
             "-l",
             "env=e2e",
             "--header",
-            "authorization=Bearer x",
+            "authorization=Basic x",
             "-i",
             "5s",
-            "--foreground",
+            "--check",
         ])
         .expect("parses");
-        let Command::Start(args) = cli.command else {
-            panic!("start")
-        };
-        assert_eq!(args.endpoint.as_str(), "http://c:4318/");
-        assert_eq!(args.service_name, "svc");
-        assert_eq!(args.labels.len(), 2);
-        assert_eq!(args.headers, vec![("authorization".to_owned(), "Bearer x".to_owned())]);
-        assert_eq!(args.interval, Duration::from_secs(5));
-        assert!(args.foreground);
+        assert_eq!(cli.endpoint.as_str(), "http://c:4318/");
+        assert_eq!(cli.service_name, "svc");
+        assert_eq!(
+            cli.labels,
+            vec![("vm".into(), "1".into()), ("env".into(), "e2e".into())]
+        );
+        assert_eq!(cli.headers, vec![("authorization".into(), "Basic x".into())]);
+        assert_eq!(cli.interval, Duration::from_secs(5));
+        assert!(cli.check);
+    }
+
+    #[test]
+    fn the_endpoint_is_required() {
+        assert!(Cli::try_parse_from(["t"]).is_err());
     }
 }
