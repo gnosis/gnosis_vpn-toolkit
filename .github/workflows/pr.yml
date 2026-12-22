@@ -74,9 +74,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Run checks
-        uses: hoprnet/hopr-workflows/actions/nix-action@9d3880d21d35d3ee6d3bc5cde6b62e91a84b56d8 # nix-action-v1
+        uses: hoprnet/hopr-workflows/actions/nix-action@6eb02a6d27b5b0a9eb34ff165894bf2cf592cc1e # nix-action-v2.0.0
         with:
-          source_branch: ${{ github.event.pull_request.head.sha || github.sha }}
+          repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
           cachix_cache_name: gnosis-vpn-toolkit
           cachix_auth_token: "${{ secrets.CACHIX_AUTH_TOKEN }}"
           command: nix flake check -L --show-trace --max-jobs 1
@@ -86,9 +86,9 @@ jobs:
     steps:
       # Its own job: the DB is fetched live, so a new RUSTSEC reddens this with no PR change.
       - name: Run cargo audit
-        uses: hoprnet/hopr-workflows/actions/nix-action@9d3880d21d35d3ee6d3bc5cde6b62e91a84b56d8 # nix-action-v1
+        uses: hoprnet/hopr-workflows/actions/nix-action@6eb02a6d27b5b0a9eb34ff165894bf2cf592cc1e # nix-action-v2.0.0
         with:
-          source_branch: ${{ github.event.pull_request.head.sha || github.sha }}
+          repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
           cachix_cache_name: gnosis-vpn-toolkit
           cachix_auth_token: "${{ secrets.CACHIX_AUTH_TOKEN }}"
           command: nix run -L .#audit

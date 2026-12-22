@@ -41,7 +41,7 @@ jobs:
       # Fails at token minting if the app installation lacks this permission.
       - name: Generate GitHub App token
         id: bot-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.GH_APP_GNOSISVPN_CLIENT_ID }}
           private-key: ${{ secrets.GH_APP_GNOSISVPN_BOT_PRIVATE_KEY }}
@@ -49,11 +49,11 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.bot-token.outputs.token }}
       - name: Setup Nix
-        uses: hoprnet/hopr-workflows/actions/setup-nix@ade4bbd75f7204255c61d19c23f67d3da221e7d2 # setup-nix-v2.0.2
+        uses: hoprnet/hopr-workflows/actions/setup-nix@680907b8a9e6fd54a7d57db5bc9063a5ee2c568b # setup-nix-v2.2.2
         with:
           cachix_cache_name: gnosis-vpn-toolkit
           cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
