@@ -1,12 +1,13 @@
 //! Update install engine.
 //!
 //! Ported from `gnosis_vpn-lib::update`, decoupled from the root daemon and the
-//! socket IPC. The engine ([`install_engine`]) drives the
+//! socket IPC. The engine ([`spawn_engine`]) drives the
 //! download → verify → install pipeline and emits [`UpdateStatus`] on a tokio
 //! mpsc channel; the binary forwards each status to stdout as newline-delimited
 //! JSON (see `gnosis_vpn_toolkit_common::output`) instead of over a socket.
 //!
 //! The engine downloads a `.pkg`, verifies its SHA-256 and signature, and runs `installer(8)`. macOS only.
+//! [`EngineMode`] picks the whole pipeline or one half: an unprivileged download, then a root install of that file.
 
 mod download;
 #[cfg(target_os = "macos")]
@@ -16,16 +17,17 @@ pub mod paths;
 pub mod self_update;
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[cfg(test)]
 use bytesize::ByteSize;
 use reqwest::Client;
+use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::manifest::{self, Channel, ChannelRelease, EndOfLife, Manifest};
@@ -113,26 +115,36 @@ pub fn ensure_installable(
     target_channel: Channel,
     allow_downgrade: bool,
 ) -> Result<Ordering, GateError> {
-    let ordering = compare_versions(&release.version, current_app_version);
-    if channel_of_version(current_app_version) != target_channel {
-        return Ok(ordering);
-    }
-
-    if compare_versions(current_app_version, &release.min_app_version) == Ordering::Less {
+    let is_same_channel = channel_of_version(current_app_version) == target_channel;
+    if is_same_channel && compare_versions(current_app_version, &release.min_app_version) == Ordering::Less {
         return Err(GateError::AppTooOld {
             current: current_app_version.to_string(),
             required: release.min_app_version.clone(),
             candidate: release.version.clone(),
         });
     }
+    ensure_version_change(&release.version, current_app_version, target_channel, allow_downgrade)
+}
+
+/// The part of [`ensure_installable`] that needs only the candidate's version, so it also gates a pkg without a manifest.
+pub fn ensure_version_change(
+    candidate: &str,
+    current_app_version: &str,
+    target_channel: Channel,
+    allow_downgrade: bool,
+) -> Result<Ordering, GateError> {
+    let ordering = compare_versions(candidate, current_app_version);
+    if channel_of_version(current_app_version) != target_channel {
+        return Ok(ordering);
+    }
 
     match ordering {
         Ordering::Equal => Err(GateError::AlreadyInstalled {
-            candidate: release.version.clone(),
+            candidate: candidate.to_string(),
         }),
         Ordering::Less if !allow_downgrade => Err(GateError::Downgrade {
             current: current_app_version.to_string(),
-            candidate: release.version.clone(),
+            candidate: candidate.to_string(),
         }),
         _ => Ok(ordering),
     }
@@ -162,6 +174,7 @@ impl std::fmt::Display for UpdateStage {
 /// Streaming status emitted by the install engine: phase markers
 /// `Checking → Downloading → Installing`, then a terminal `Completed`/`Failed`.
 /// `DownloadProgress` lines follow `Downloading`, one per whole percent.
+/// A download-only run ends in `Downloaded` instead and never reaches `Installing`.
 ///
 /// Rich release info (target version, notes, size) is available from the
 /// separate `check-update` command ([`CheckOutcome::Available`]), not from
@@ -181,6 +194,8 @@ pub enum UpdateStatus {
     Installing,
     /// Terminal success — the newly installed version.
     Completed { new_version: String },
+    /// Terminal success of a download-only run; `path` is what `install --file` takes.
+    Downloaded { version: String, path: PathBuf },
     /// Terminal failure at `stage`.
     Failed { stage: UpdateStage, error: String },
 }
@@ -188,7 +203,10 @@ pub enum UpdateStatus {
 impl UpdateStatus {
     /// `true` if no further status will follow this one (channel will close).
     pub fn is_terminal(&self) -> bool {
-        matches!(self, UpdateStatus::Completed { .. } | UpdateStatus::Failed { .. })
+        matches!(
+            self,
+            UpdateStatus::Completed { .. } | UpdateStatus::Downloaded { .. } | UpdateStatus::Failed { .. }
+        )
     }
 
     /// `true` for a `Failed` terminal status (used to pick a process exit code).
@@ -205,6 +223,7 @@ impl std::fmt::Display for UpdateStatus {
             UpdateStatus::DownloadProgress { percent } => write!(f, "downloading update: {percent}%"),
             UpdateStatus::Installing => f.write_str("installing update"),
             UpdateStatus::Completed { new_version } => write!(f, "completed: {new_version}"),
+            UpdateStatus::Downloaded { version, path } => write!(f, "downloaded: {version} at {}", path.display()),
             UpdateStatus::Failed { stage, error } => write!(f, "failed at {stage}: {error}"),
         }
     }
@@ -343,7 +362,7 @@ pub struct EngineInput {
     pub allow_downgrade: bool,
     /// Currently-installed app version (from the installer's version file).
     pub current_app_version: String,
-    /// Root-owned directory where the artifact is downloaded.
+    /// Where the artifact lands: root-owned, except for [`EngineMode::Download`], which uses the caller's own cache.
     pub download_dir: PathBuf,
     /// Optional path to write `last_update_attempt.json` to.
     pub attempt_state_path: Option<PathBuf>,
@@ -351,10 +370,25 @@ pub struct EngineInput {
     pub audit_log_path: Option<PathBuf>,
 }
 
+/// Which part of the pipeline a run drives.
+#[derive(Clone, Debug)]
+pub enum EngineMode {
+    /// Download and install in one root run.
+    Update,
+    /// Download and verify only, ending in `Downloaded`. Needs no privileges.
+    Download,
+    /// Install a file an earlier `Download` run produced, without touching the network. Root.
+    Install {
+        file: PathBuf,
+        /// Tell the pkg not to reopen the app.
+        no_launch: bool,
+    },
+}
+
 /// Spawn the install engine task and return an `mpsc::Receiver` that yields
 /// each `UpdateStatus` until terminal, then closes.
 ///
-/// The engine emits this coarse sequence:
+/// [`EngineMode::Update`] emits this coarse sequence:
 /// 1. `Checking` → resolve what to install (manifest fetch + integrity; SHA
 ///    only for now, PGP TODO)
 /// 2. `Downloading` → the `.pkg` download has started, then `DownloadProgress`
@@ -362,24 +396,37 @@ pub struct EngineInput {
 /// 3. `Installing` → download finished, `installer(8)` running
 /// 4. terminal `Completed { new_version }`
 ///
+/// [`EngineMode::Download`] stops after step 2 with `Downloaded { version, path }`,
+/// skipping `Downloading` when a verified copy is already there;
+/// [`EngineMode::Install`] skips step 2 and fetches no manifest: `Checking`
+/// covers the file's signature and the version recorded inside it.
+///
 /// On any failure the engine emits `Failed { stage, error }` and stops. The
 /// `stage` may be finer-grained than the status stream (e.g. `Verify` on a
 /// SHA mismatch).
-pub fn install_engine(input: EngineInput) -> mpsc::Receiver<UpdateStatus> {
+pub fn spawn_engine(input: EngineInput, mode: EngineMode) -> mpsc::Receiver<UpdateStatus> {
     let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move { run_engine(input, tx).await });
+    tokio::spawn(async move { run_engine(input, mode, tx).await });
     rx
 }
 
-async fn run_engine(input: EngineInput, tx: mpsc::Sender<UpdateStatus>) {
-    let outcome = drive_engine(&input, &tx).await;
+/// [`spawn_engine`] for the whole pipeline.
+pub fn install_engine(input: EngineInput) -> mpsc::Receiver<UpdateStatus> {
+    spawn_engine(input, EngineMode::Update)
+}
+
+async fn run_engine(input: EngineInput, mode: EngineMode, tx: mpsc::Sender<UpdateStatus>) {
+    let outcome = match &mode {
+        EngineMode::Update => drive_update(&input, &tx).await,
+        EngineMode::Download => drive_download(&input, &tx).await,
+        EngineMode::Install { file, no_launch } => drive_install(&input, file, *no_launch, &tx).await,
+    };
     let (last, updater_version) = match outcome {
-        Ok(outcome) => (
-            UpdateStatus::Completed {
-                new_version: outcome.version,
-            },
-            outcome.updater_version,
-        ),
+        Ok(EngineOutcome::Installed {
+            version,
+            updater_version,
+        }) => (UpdateStatus::Completed { new_version: version }, updater_version),
+        Ok(EngineOutcome::Downloaded { version, path }) => (UpdateStatus::Downloaded { version, path }, None),
         Err((stage, error)) => (UpdateStatus::Failed { stage, error }, None),
     };
     persist_attempt(&input, &last).await;
@@ -387,31 +434,50 @@ async fn run_engine(input: EngineInput, tx: mpsc::Sender<UpdateStatus>) {
     let _ = tx.send(last).await;
 }
 
-/// Successful engine outcome: the installed release version, plus the new
-/// on-disk updater binary's own `version` output when the post-install
-/// self-update probe succeeded (see `self_update`) — recorded in the audit
-/// log as proof the updater replaced itself.
-struct EngineOutcome {
-    version: String,
-    updater_version: Option<String>,
+enum EngineOutcome {
+    /// The installed release version, plus the new on-disk updater binary's
+    /// own `version` output when the post-install self-update probe succeeded
+    /// (see `self_update`) — recorded in the audit log as proof the updater
+    /// replaced itself.
+    Installed {
+        version: String,
+        updater_version: Option<String>,
+    },
+    Downloaded {
+        version: String,
+        path: PathBuf,
+    },
 }
 
-async fn drive_engine(
-    input: &EngineInput,
-    tx: &mpsc::Sender<UpdateStatus>,
-) -> Result<EngineOutcome, (UpdateStage, String)> {
+type StageError = (UpdateStage, String);
+
+enum ResolveError {
+    Manifest(String),
+    Gate(GateError),
+}
+
+impl From<ResolveError> for StageError {
+    fn from(e: ResolveError) -> Self {
+        let error = match e {
+            ResolveError::Manifest(error) => error,
+            ResolveError::Gate(gate) => gate.to_string(),
+        };
+        (UpdateStage::Check, error)
+    }
+}
+
+/// Fetch the manifest and gate its release for `input.channel` against the installed version.
+async fn resolve_release(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<ChannelRelease, ResolveError> {
     let _ = tx.send(UpdateStatus::Checking).await;
 
     let manifest = manifest::download(&input.client, input.channel)
         .await
-        .map_err(|e| (UpdateStage::Check, e.to_string()))?;
+        .map_err(|e| ResolveError::Manifest(e.to_string()))?;
 
-    let release = manifest.pick(input.channel).cloned().ok_or_else(|| {
-        (
-            UpdateStage::Check,
-            GateError::NoReleaseForChannel(input.channel).to_string(),
-        )
-    })?;
+    let release = manifest
+        .pick(input.channel)
+        .cloned()
+        .ok_or(ResolveError::Gate(GateError::NoReleaseForChannel(input.channel)))?;
 
     ensure_installable(
         &release,
@@ -419,28 +485,125 @@ async fn drive_engine(
         input.channel,
         input.allow_downgrade,
     )
-    .map_err(|e| (UpdateStage::Check, e.to_string()))?;
+    .map_err(ResolveError::Gate)?;
 
-    let _ = tx.send(UpdateStatus::Downloading).await;
+    Ok(release)
+}
 
-    let artifact_path = download_artifact(input, &release, tx)
+async fn drive_update(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
+    let release = resolve_release(input, tx).await?;
+    let artifact_path = fetch_verified(input, &release, tx).await?;
+    install_verified(&artifact_path, release.version, false, tx).await
+}
+
+async fn drive_download(input: &EngineInput, tx: &mpsc::Sender<UpdateStatus>) -> Result<EngineOutcome, StageError> {
+    let release = match resolve_release(input, tx).await {
+        Ok(release) => release,
+        Err(e) => {
+            // Nothing left to install, so an earlier download is dead weight; a failed fetch proves nothing.
+            if matches!(e, ResolveError::Gate(_)) {
+                purge_except(&input.download_dir, None).await;
+            }
+            return Err(e.into());
+        }
+    };
+
+    let filename = safe_artifact_filename(&release.download_url).ok_or_else(|| {
+        (
+            UpdateStage::Download,
+            DownloadError::InvalidFilename(release.download_url.to_string()).to_string(),
+        )
+    })?;
+    purge_except(&input.download_dir, Some(&filename)).await;
+
+    let cached = input.download_dir.join(&filename);
+    let path = if is_regular_file(&cached).await && verify_artifact(&cached, &release).await.is_ok() {
+        tracing::info!(path = %cached.display(), "verified download already present — not downloading again");
+        cached
+    } else {
+        fetch_verified(input, &release, tx).await?
+    };
+
+    Ok(EngineOutcome::Downloaded {
+        version: release.version,
+        path,
+    })
+}
+
+async fn drive_install(
+    input: &EngineInput,
+    file: &Path,
+    no_launch: bool,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<EngineOutcome, StageError> {
+    let _ = tx.send(UpdateStatus::Checking).await;
+
+    let artifact_path = stage_download(file, &input.download_dir)
         .await
         .map_err(|e| (UpdateStage::Download, e.to_string()))?;
+    let version = match inspect_package(&artifact_path, input).await {
+        Ok(version) => version,
+        Err(e) => {
+            remove_leftover(&artifact_path).await;
+            return Err(e);
+        }
+    };
+    install_verified(&artifact_path, version, no_launch, tx).await
+}
 
-    // SHA-256 verify happens silently between download and install; a mismatch
-    // surfaces as `Failed { stage: Verify }`. No dedicated status is emitted so
-    // the stream stays coarse.
-    verify_sha256(&artifact_path, &release)
+/// The manifest checks done offline: the signature proves the pkg is ours, the version signed into it feeds the gate.
+async fn inspect_package(path: &Path, input: &EngineInput) -> Result<String, StageError> {
+    install_platform::verify_signature(path)
         .await
         .map_err(|e| (UpdateStage::Verify, e))?;
+    let version = install_platform::package_version(path)
+        .await
+        .map_err(|e| (UpdateStage::Verify, e))?;
+    ensure_version_change(
+        &version,
+        &input.current_app_version,
+        input.channel,
+        input.allow_downgrade,
+    )
+    .map_err(|e| (UpdateStage::Check, e.to_string()))?;
+    Ok(version)
+}
 
-    // installer(8) skips Gatekeeper, so an unsigned pkg would install as root.
-    #[cfg(target_os = "macos")]
-    if let Err(e) = install_platform::verify_signature(&artifact_path).await {
-        remove_leftover(&artifact_path).await;
+/// Download the release into `input.download_dir` and verify it; a file that fails either step is removed.
+async fn fetch_verified(
+    input: &EngineInput,
+    release: &ChannelRelease,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<PathBuf, StageError> {
+    let _ = tx.send(UpdateStatus::Downloading).await;
+
+    let artifact_path = download_artifact(input, release, tx)
+        .await
+        .map_err(|e| (UpdateStage::Download, e.to_string()))?;
+    verify_artifact(&artifact_path, release).await?;
+    Ok(artifact_path)
+}
+
+/// SHA-256, then the pkg signature: installer(8) skips Gatekeeper, so an unsigned pkg would install as root.
+async fn verify_artifact(path: &Path, release: &ChannelRelease) -> Result<(), StageError> {
+    let verified = match verify_sha256(path, release).await {
+        Ok(()) => install_platform::verify_signature(path).await,
+        mismatch => mismatch,
+    };
+    if let Err(e) = verified {
+        remove_leftover(path).await;
         return Err((UpdateStage::Verify, e));
     }
+    Ok(())
+}
 
+/// Run the platform installer on an artifact that passed verification.
+async fn install_verified(
+    artifact_path: &Path,
+    version: String,
+    no_launch: bool,
+    tx: &mpsc::Sender<UpdateStatus>,
+) -> Result<EngineOutcome, StageError> {
     // From here on the install must run to completion: on an app-triggered
     // update the pkg preinstall kills the app that spawned this process and
     // the collateral signals must not take the updater down mid-install —
@@ -455,7 +618,7 @@ async fn drive_engine(
     // dismissed on every path out of the install — success and failure alike —
     // so no `?`/early return is allowed between here and `dismiss` below.
     #[cfg(target_os = "macos")]
-    let loader = loader::show().await;
+    let loader = loader::show(no_launch).await;
 
     let _ = tx.send(UpdateStatus::Installing).await;
 
@@ -464,7 +627,7 @@ async fn drive_engine(
     #[cfg(target_os = "macos")]
     let aside = self_update::rename_aside();
 
-    let install_result = install_platform::install(&artifact_path).await;
+    let install_result = install_platform::install(artifact_path, no_launch).await;
 
     // Dismiss as soon as installer(8) returns: on CLI installs the postinstall
     // relaunches the app *mid-postinstall* — before installer(8) even exits —
@@ -483,9 +646,9 @@ async fn drive_engine(
 
     install_result.map_err(|e| (UpdateStage::Install, e))?;
     // The download is cache: nothing reads it after a successful install.
-    remove_leftover(&artifact_path).await;
-    Ok(EngineOutcome {
-        version: release.version.clone(),
+    remove_leftover(artifact_path).await;
+    Ok(EngineOutcome::Installed {
+        version,
         updater_version,
     })
 }
@@ -493,6 +656,23 @@ async fn drive_engine(
 async fn remove_leftover(path: &std::path::Path) {
     if let Err(e) = tokio::fs::remove_file(path).await {
         tracing::debug!(path = %path.display(), error = %e, "cannot remove install leftover");
+    }
+}
+
+async fn is_regular_file(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path).await.is_ok_and(|meta| meta.is_file())
+}
+
+/// Best-effort removal of every file in `dir` but `keep`: installers of releases that are no longer offered.
+async fn purge_except(dir: &Path, keep: Option<&str>) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if keep.is_some_and(|keep| entry.file_name() == keep) {
+            continue;
+        }
+        remove_leftover(&entry.path()).await;
     }
 }
 
@@ -534,6 +714,8 @@ enum DownloadError {
     },
     #[error("unexpected http status: {0}")]
     UnexpectedStatus(reqwest::StatusCode),
+    #[error("cannot read downloaded update {path}: {source}; run download first")]
+    UnreadableDownload { path: String, source: std::io::Error },
 }
 
 const FREE_SPACE_HEADROOM: u64 = 500 * 1024 * 1024; // plan: size + 500 MB headroom
@@ -599,41 +781,12 @@ async fn download_artifact(
         return Err(DownloadError::InsecureUrl(release.download_url.scheme().to_string()));
     }
 
-    tokio::fs::create_dir_all(&input.download_dir).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&input.download_dir, std::fs::Permissions::from_mode(0o700)).await;
-    }
-
     // Refuse to act on a download URL whose last path segment is not a safe
     // basename: a malformed URL is a hard failure rather than a guessed name.
     let filename = safe_artifact_filename(&release.download_url)
         .ok_or_else(|| DownloadError::InvalidFilename(release.download_url.to_string()))?;
-    let target = input.download_dir.join(&filename);
-
-    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
-        if meta.file_type().is_symlink() {
-            return Err(DownloadError::SymlinkDownloadPath);
-        }
-        // pre-existing regular file: remove it so we always create_new
-        let _ = tokio::fs::remove_file(&target).await;
-    }
-
     let expected = release.size_bytes.as_u64();
-    let need = expected + FREE_SPACE_HEADROOM;
-    if let Some(free) = free_bytes(&input.download_dir)
-        && free < need
-    {
-        return Err(DownloadError::InsufficientSpace { needed: need, free });
-    }
-
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&target).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600)).await;
-    }
+    let (target, mut file) = create_target(&input.download_dir, &filename, expected).await?;
 
     // The download runs over the VPN link itself — high latency, routine
     // connection drops. fetch_with_resume retries and continues via HTTP Range
@@ -678,8 +831,80 @@ async fn download_artifact(
     Ok(target)
 }
 
+/// Create `dir` (owner-only) and a fresh owner-only `filename` in it, replacing a leftover of the same name.
+async fn create_target(dir: &Path, filename: &str, size: u64) -> Result<(PathBuf, tokio::fs::File), DownloadError> {
+    tokio::fs::create_dir_all(dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+
+    let target = dir.join(filename);
+    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
+        if meta.file_type().is_symlink() {
+            return Err(DownloadError::SymlinkDownloadPath);
+        }
+        // pre-existing regular file: remove it so we always create_new
+        let _ = tokio::fs::remove_file(&target).await;
+    }
+
+    let need = size + FREE_SPACE_HEADROOM;
+    if let Some(free) = free_bytes(dir)
+        && free < need
+    {
+        return Err(DownloadError::InsufficientSpace { needed: need, free });
+    }
+
+    let file = OpenOptions::new().write(true).create_new(true).open(&target).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600)).await;
+    }
+    Ok((target, file))
+}
+
+/// Copy the caller's download into the root-only `dir`: its owner can still rewrite the original.
+async fn stage_download(source: &Path, dir: &Path) -> Result<PathBuf, DownloadError> {
+    let unreadable = |e: std::io::Error| DownloadError::UnreadableDownload {
+        path: source.display().to_string(),
+        source: e,
+    };
+    // `file_name` is a single normal component or nothing, so the name cannot leave `dir`.
+    let filename = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| unreadable(std::io::Error::other("not a file path")))?;
+    let reader = tokio::fs::File::from_std(open_regular_nofollow(source).map_err(unreadable)?);
+    let size = reader.metadata().await.map_err(unreadable)?.len();
+
+    let (target, mut file) = create_target(dir, filename, size).await?;
+    // Bounded, so a source still growing cannot fill the disk.
+    let copied = match tokio::io::copy(&mut reader.take(size), &mut file).await {
+        Ok(_) => file.flush().await,
+        Err(e) => Err(e),
+    };
+    drop(file);
+    if let Err(e) = copied {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(e.into());
+    }
+    Ok(target)
+}
+
+/// The path is caller-supplied and root reads it: a symlink is not followed and a FIFO never blocks (O_NONBLOCK).
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty())?;
+    let stat = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(std::fs::File::from(fd))
+}
+
 async fn verify_sha256(path: &std::path::Path, release: &ChannelRelease) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
     // Stream the artifact through the hasher with a fixed buffer instead of
     // reading the whole (potentially hundreds-of-MB) file into memory.
     let mut file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
@@ -725,6 +950,14 @@ fn check_signature_report(report: &str) -> Result<(), String> {
         return Ok(());
     };
     Err(format!("{problem} (team {SIGNING_TEAM_ID}): {}", report.trim()))
+}
+
+/// The version productbuild records in a pkg's `Distribution`, the same string the manifest publishes.
+#[cfg(any(target_os = "macos", test))]
+fn product_version(distribution: &str) -> Option<String> {
+    let tag = distribution.split("<product ").nth(1)?.split('>').next()?;
+    let version = tag.split("version=\"").nth(1)?.split('"').next()?;
+    (!version.is_empty()).then(|| version.to_string())
 }
 
 /// Best-effort free-space probe using `statvfs(3)` on Unix. Returns `None` if
@@ -791,6 +1024,29 @@ pub(crate) mod install_platform {
     use std::path::Path;
     use tokio::process::Command;
 
+    /// Install the `.pkg`; `no_launch` asks its postinstall to leave the app closed.
+    pub async fn install(path: &Path, no_launch: bool) -> Result<(), String> {
+        let marker = super::paths::no_launch_marker_path();
+        if let Err(e) = set_no_launch_marker(&marker, no_launch) {
+            tracing::warn!(error = %e, no_launch, "cannot set the no-launch marker");
+        }
+        let result = run_installer(path).await;
+        // The postinstall deletes it; a failed preinstall leaves it behind.
+        let _ = std::fs::remove_file(&marker);
+        result
+    }
+
+    /// Writes the marker, or clears one an interrupted run left so a plain install reopens the app.
+    pub(super) fn set_no_launch_marker(marker: &Path, no_launch: bool) -> std::io::Result<()> {
+        if no_launch {
+            return super::loader::write_status(marker, "");
+        }
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Spawn `installer(8)` for the downloaded `.pkg` and wait for it to exit.
     ///
     /// The process should be ready to exit immediately after this returns: the
@@ -805,7 +1061,7 @@ pub(crate) mod install_platform {
     /// `audit_log`, the terminal NDJSON emit) must not re-read or re-exec
     /// this process's own binary; the only deliberate exec afterwards is
     /// `self_update::finish` probing the NEW on-disk binary's `version`.
-    pub async fn install(path: &Path) -> Result<(), String> {
+    async fn run_installer(path: &Path) -> Result<(), String> {
         use std::process::Stdio;
         use std::time::Duration;
 
@@ -874,6 +1130,34 @@ pub(crate) mod install_platform {
         super::check_signature_report(&report)
     }
 
+    /// The pkg's own version. Only meaningful after [`verify_signature`], which covers the table xar checks `Distribution` against.
+    pub async fn package_version(path: &Path) -> Result<String, String> {
+        let scratch = path.with_extension("distribution");
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+        tokio::fs::create_dir(&scratch)
+            .await
+            .map_err(|e| format!("cannot create {}: {e}", scratch.display()))?;
+        let output = Command::new("/usr/bin/xar")
+            .arg("-x")
+            .arg("-f")
+            .arg(path)
+            .arg("-C")
+            .arg(&scratch)
+            .arg("Distribution")
+            .output()
+            .await;
+        let distribution = tokio::fs::read_to_string(scratch.join("Distribution")).await;
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+
+        let output = output.map_err(|e| format!("xar spawn failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("xar exited with {}: {}", output.status, stderr.trim()));
+        }
+        let distribution = distribution.map_err(|e| format!("pkg has no readable Distribution: {e}"))?;
+        super::product_version(&distribution).ok_or_else(|| "pkg Distribution names no product version".to_string())
+    }
+
     /// Read `pipe` to a lossy string in the background so the child never
     /// stalls on a full pipe. The task is detached: if a stray fd-holder
     /// keeps the pipe open past the child's exit, `install`'s drain cap
@@ -893,12 +1177,20 @@ pub(crate) mod install_platform {
     }
 }
 
-/// Unreachable on Linux (the CLI refuses first), but `drive_engine` calls `install` unconditionally.
+/// Unreachable on Linux (the CLI refuses first), but the engine calls these unconditionally.
 #[cfg(target_os = "linux")]
 pub(crate) mod install_platform {
     use std::path::Path;
 
-    pub async fn install(_path: &Path) -> Result<(), String> {
+    pub async fn install(_path: &Path, _no_launch: bool) -> Result<(), String> {
+        Err(super::MANUAL_UPDATE_HINT.to_string())
+    }
+
+    pub async fn verify_signature(_path: &Path) -> Result<(), String> {
+        Err(super::MANUAL_UPDATE_HINT.to_string())
+    }
+
+    pub async fn package_version(_path: &Path) -> Result<String, String> {
         Err(super::MANUAL_UPDATE_HINT.to_string())
     }
 }
@@ -1221,6 +1513,30 @@ mod tests {
         assert!(!UpdateStatus::Checking.is_terminal());
         assert!(!UpdateStatus::Downloading.is_terminal());
         assert!(!UpdateStatus::Installing.is_terminal());
+    }
+
+    #[test]
+    fn downloaded_is_a_terminal_success_naming_the_file() {
+        let status = UpdateStatus::Downloaded {
+            version: "1.2.3".into(),
+            path: PathBuf::from("/cache/gnosisvpn_1.2.3_arm64.pkg"),
+        };
+        assert!(status.is_terminal());
+        assert!(!status.is_failure());
+        assert_eq!(
+            status.to_string(),
+            "downloaded: 1.2.3 at /cache/gnosisvpn_1.2.3_arm64.pkg"
+        );
+
+        let json = serde_json::to_string(&status).expect("ser");
+        assert_eq!(
+            json,
+            r#"{"Downloaded":{"version":"1.2.3","path":"/cache/gnosisvpn_1.2.3_arm64.pkg"}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<UpdateStatus>(&json).expect("de"),
+            UpdateStatus::Downloaded { version, .. } if version == "1.2.3"
+        ));
     }
 
     #[test]
@@ -1721,5 +2037,183 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    const PKG_NAME: &str = "gnosisvpn_1.2.3_arm64.pkg";
+    const PKG_BYTES: &[u8] = b"not really a pkg, but bytes with a known hash";
+
+    /// A release whose manifest entry describes `content` published as `filename`.
+    fn release_of(filename: &str, content: &[u8]) -> ChannelRelease {
+        ChannelRelease {
+            download_url: Url::parse(&format!("https://download.gnosisvpn.io/macos/stable/{filename}")).unwrap(),
+            size_bytes: ByteSize::b(content.len() as u64),
+            sha256: Hash(Sha256::digest(content).into()),
+            ..release("1.2.3", "1.0.0", "14.0")
+        }
+    }
+
+    /// `<temp>/user` holds what a `download` run left, `<temp>/root` is the engine's own directory.
+    fn staging_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("gnosis_vpn-update-stage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user = base.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        (base.clone(), user, base.join("root"))
+    }
+
+    #[tokio::test]
+    async fn stage_download_copies_the_file_into_the_engine_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, user, root) = staging_dirs("copy");
+        let source = user.join(PKG_NAME);
+        std::fs::write(&source, PKG_BYTES).unwrap();
+
+        let staged = stage_download(&source, &root).await.unwrap();
+
+        assert_eq!(staged, root.join(PKG_NAME));
+        assert_eq!(std::fs::read(&staged).unwrap(), PKG_BYTES);
+        assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(source.exists(), "the caller's file is left alone");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_download_refuses_anything_but_a_regular_file() {
+        let (base, user, root) = staging_dirs("planted");
+        let source = user.join(PKG_NAME);
+
+        let err = stage_download(&source, &root).await.unwrap_err();
+        assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
+        assert!(err.to_string().ends_with("run download first"), "{err}");
+
+        let elsewhere = user.join("elsewhere");
+        std::fs::write(&elsewhere, PKG_BYTES).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &source).unwrap();
+        let err = stage_download(&source, &root).await.unwrap_err();
+        assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
+        std::fs::remove_file(&source).unwrap();
+
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let err = stage_download(&source, &root).await.unwrap_err();
+        assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
+        std::fs::remove_file(&source).unwrap();
+
+        std::fs::create_dir(&source).unwrap();
+        let err = stage_download(&source, &root).await.unwrap_err();
+        assert!(matches!(err, DownloadError::UnreadableDownload { .. }), "{err}");
+
+        assert!(!root.join(PKG_NAME).exists(), "nothing was staged");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ensure_version_change_gates_a_package_by_its_own_version() {
+        let gate =
+            |candidate, allow_downgrade| ensure_version_change(candidate, "1.5.0", Channel::Stable, allow_downgrade);
+
+        assert_eq!(gate("1.5.1", false).unwrap(), Ordering::Greater);
+        assert!(matches!(gate("1.5.0", false), Err(GateError::AlreadyInstalled { .. })));
+        assert!(matches!(gate("1.4.3", false), Err(GateError::Downgrade { .. })));
+        assert_eq!(gate("1.4.3", true).unwrap(), Ordering::Less);
+        // An older build of another channel is still a downgrade unless that channel was asked for.
+        assert!(matches!(
+            gate("1.4.3-0.20261218092216", false),
+            Err(GateError::Downgrade { .. })
+        ));
+        assert_eq!(
+            ensure_version_change("1.4.3-0.20261218092216", "1.5.0", Channel::Snapshot, false).unwrap(),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn product_version_reads_what_productbuild_recorded() {
+        let distribution = |product: &str| {
+            format!(
+                "<installer-gui-script minSpecVersion=\"2\">\n    <title>Gnosis VPN</title>\n    \
+                 <pkg-ref id=\"com.gnosisvpn.gnosisvpnclient\" version=\"9.9.9\" auth=\"root\">#GnosisVPN.pkg</pkg-ref>\n    \
+                 {product}\n</installer-gui-script>"
+            )
+        };
+
+        assert_eq!(
+            product_version(&distribution(r#"<product version="1.5.0"/>"#)).as_deref(),
+            Some("1.5.0")
+        );
+        assert_eq!(
+            product_version(&distribution(r#"<product id="x" version="1.5.1-0.20261219010918"/>"#)).as_deref(),
+            Some("1.5.1-0.20261219010918")
+        );
+        assert_eq!(product_version(&distribution("")), None);
+        assert_eq!(product_version(&distribution(r#"<product version=""/>"#)), None);
+        assert_eq!(product_version(&distribution(r#"<product id="x"/>"#)), None);
+    }
+
+    #[tokio::test]
+    async fn verify_artifact_removes_a_file_with_the_wrong_hash() {
+        let (base, user, _root) = staging_dirs("hash");
+        let path = user.join(PKG_NAME);
+        std::fs::write(&path, b"tampered").unwrap();
+
+        let (stage, error) = verify_artifact(&path, &release_of(PKG_NAME, PKG_BYTES))
+            .await
+            .unwrap_err();
+
+        assert_eq!(stage, UpdateStage::Verify);
+        assert!(error.starts_with("sha256 mismatch"), "{error}");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_except_keeps_only_the_named_file() {
+        let (base, user, root) = staging_dirs("purge");
+        for name in ["old.pkg", PKG_NAME, "older.pkg"] {
+            std::fs::write(user.join(name), b"x").unwrap();
+        }
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        purge_except(&user, Some(PKG_NAME)).await;
+        assert_eq!(names(&user), [PKG_NAME]);
+
+        purge_except(&user, None).await;
+        assert!(names(&user).is_empty());
+
+        // A directory that was never created is not an error.
+        purge_except(&root, None).await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_launch_marker_is_written_on_request_and_cleared_otherwise() {
+        let base = std::env::temp_dir().join(format!("gnosis_vpn-update-no-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let marker = base.join("installer").join("no_launch");
+
+        install_platform::set_no_launch_marker(&marker, true).unwrap();
+        assert!(marker.is_file());
+
+        install_platform::set_no_launch_marker(&marker, false).unwrap();
+        assert!(!marker.exists());
+        // nothing to clear is not an error
+        install_platform::set_no_launch_marker(&marker, false).unwrap();
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

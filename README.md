@@ -15,6 +15,10 @@ crate, and what they share (stdout protocol, logging, package version) lives in
 - **`gnosis_vpn-migrate`** — moves the legacy system-wide identity into the
   installing user's per-network layout, spawned by the installer
   ([below](#gnosis_vpn-migrate)).
+- **`gnosis_vpn-telemetry`** — forwards the client's metrics to an OTLP
+  collector, for monitoring (run it under systemd or launchd; the app and the
+  installer do not start it). It reads them through `gnosis_vpn-ctl` and reports to the
+  collector rather than to stdout, see [its README](gnosis_vpn-telemetry/README.md).
 
 Future tools are added as sibling member crates. One release ships every tool
 (`binary-toolkit-<arch>` builds them all), so the installer can only bump to a
@@ -34,6 +38,12 @@ caller's decision (`gnosis_vpn-app` gates on the daemon's status).
   how `gnosis_vpn-app` drives this binary:
   - `update` streams `UpdateStatus` events (`Checking`, `Downloading`,
     `Installing`, then a terminal `Completed` or `Failed`).
+  - `download` and `install` are the two halves of `update`, streaming the
+    same `UpdateStatus` events. `download` ends in
+    `{"Downloaded": {"version": …, "path": …}}` instead of reaching
+    `Installing`, and skips `Downloading` when a verified copy of that release
+    is already there. `install` goes from `Checking` straight to `Installing`
+    and makes no network request.
   - `check-update` prints a single result object
     `{"channel": …, "outcome": …, "end_of_life": …, "manifest": …}`. `outcome`
     is the decision (`UpToDate`, `Available`, `NoReleaseForChannel`,
@@ -95,6 +105,13 @@ sudo gnosis_vpn-update update
 # Switch channels explicitly
 sudo gnosis_vpn-update update --channel stable
 
+# The same in two steps: fetch without root, then install the reported file
+gnosis_vpn-update download
+sudo gnosis_vpn-update install --file ~/Library/Caches/GnosisVPN/updates/<package>.pkg
+
+# Install and leave the app closed afterwards
+sudo gnosis_vpn-update install --file <path> --no-launch
+
 # Print this binary's version and the installed client's
 gnosis_vpn-update version
 ```
@@ -147,12 +164,42 @@ Installer choices (HOPR network, log level) survive updates without the
 updater's help: the package starts on the previous install's picks, recorded in
 `/Library/Application Support/GnosisVPN/installer/installed.plist`.
 
+#### Download now, install later
+
+`update` needs root from its first step, so a caller has to ask for the
+password before the download starts. `download` and `install` split that:
+
+- `download` needs no privileges. It checks for a release exactly as `update`
+  does, fetches the package into `~/Library/Caches/GnosisVPN/updates`, verifies
+  its SHA-256 and signature, and reports the path in `Downloaded`. Running it
+  again is cheap: a verified copy is reused, and packages of other releases are
+  removed (all of them once nothing is left to install).
+- `install --file <path>` runs as root and works offline: it fetches no
+  manifest. The file belongs to a user who can still rewrite it, so it is never
+  installed in place. `install` copies it into the root-only cache without
+  following a symlink, checks the copy's pkg signature (notarized, our
+  Developer ID Installer), reads the version recorded inside the signed pkg,
+  and refuses the installed version or an older one unless `--allow-downgrade`
+  is passed. As with `update`, a `--channel` other than the installed one skips
+  that version check. The manifest-only checks (SHA-256, `min_app_version`) are
+  `download`'s job and are not repeated.
+- `install --no-launch` leaves the app closed afterwards, for an update the app
+  starts while the user is quitting. The pkg's postinstall normally reopens the
+  app; it skips that once when it finds
+  `/Library/Application Support/GnosisVPN/installer/no_launch`, which `install`
+  writes before `installer(8)` and removes after it. A pkg that predates the
+  marker reopens the app as before. The loader window then reads "Gnosis VPN
+  will stay closed when the update finishes."
+
+An interrupted `download` starts from the beginning on its next run; a download
+resumes only within one run.
+
 ### Platform support
 
-`check-update` and `version` behave identically on macOS and Linux. `update`
-has an install engine only on macOS; on Linux it refuses immediately — before
-the VPN check, the manifest fetch or any download — and prints the apt commands
-that update a Gnosis VPN install:
+`check-update` and `version` behave identically on macOS and Linux. `update`,
+`download` and `install` have an engine only on macOS; on Linux they refuse
+immediately — before the VPN check, the manifest fetch or any download — and
+print the apt commands that update a Gnosis VPN install:
 
 ```console
 sudo apt-get update
