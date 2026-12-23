@@ -49,6 +49,13 @@ pub fn config_link() -> PathBuf {
     PathBuf::from("/etc/gnosisvpn/config.toml")
 }
 
+/// Root's persisted killswitch state (client `gnosis_vpn-root`), relative to `/`; the real path, since the handles never follow a symlink.
+#[cfg(target_os = "macos")]
+pub const KILLSWITCH_STATE_DIR: &str = "private/var/db/gnosisvpn";
+#[cfg(target_os = "linux")]
+pub const KILLSWITCH_STATE_DIR: &str = "var/lib/gnosisvpn";
+pub const KILLSWITCH_STATE_FILE: &str = "killswitch.json";
+
 #[cfg(target_os = "macos")]
 pub fn migrate_log() -> PathBuf {
     PathBuf::from("/Library/Logs/GnosisVPN/installer/migrate.log")

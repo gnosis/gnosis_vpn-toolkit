@@ -246,6 +246,9 @@ impl fmt::Display for Outcome {
                 for path in &report.removed {
                     writeln!(f, "  removed {}", path.display())?;
                 }
+                for path in &report.written {
+                    writeln!(f, "  wrote {}", path.display())?;
+                }
                 for problem in &report.failed {
                     writeln!(f, "  FAILED {}: {}", problem.path.display(), problem.error)?;
                 }
